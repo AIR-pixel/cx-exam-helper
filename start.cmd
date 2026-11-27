@@ -66,6 +66,29 @@ if errorlevel 1 (
 )
 echo     manager OK
 
+rem --- qoder 插件依赖自检 ------------------------------------------------
+rem
+rem engine-qoder.mjs 直接 import 插件的内部模块 host-heartbeat-<hash>.js，
+rem 而那个模块 import 了十几个 @deepseek-ai/* 包 —— 在 DSH 里是
+rem peerDependency（宿主进程提供），插件自己的 node_modules 里没有。
+rem
+rem 我们从独立 Node 进程 import 它，宿主不存在，于是：
+rem   Cannot find package '@deepseek-ai/dsh-atomic-write'
+rem   → 视觉路径整个失败 → 退回 OCR → OCR 也超时
+rem   → 浮层显示「这一屏没有文字，图片题需要 OCR 服务（未配置）」
+rem
+rem 2026-11-27 踩到。那个提示极具误导性：真实原因是模型压根没被调用。
+rem 升级 DSH 后一定会再犯（asar 内容变了），所以每次启动都自检一次。
+rem 脚本幂等，缺的才抽，已存在的跳过。
+if exist "%~dp0scripts\fix-qoder-deps.ps1" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\fix-qoder-deps.ps1" >nul 2>nul
+  if errorlevel 1 (
+    echo     WARN: qoder deps check failed ^(vision may fall back to OCR^)
+  ) else (
+    echo     qoder deps OK
+  )
+)
+
 rem --- 强制把 bind 校正成 0.0.0.0 ---------------------------------------
 rem manager 的内存配置可能还留着旧值（磁盘改了它不重读），启动出来的
 rem answer-server 就只绑 127.0.0.1，手机走 WiFi 必然「连接失败」。
