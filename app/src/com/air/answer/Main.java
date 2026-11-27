@@ -157,7 +157,32 @@ public class Main extends Activity {
         sb.append("服务地址：").append(ConfigStore.endpoint()).append('\n');
         sb.append("总开关：").append(ToggleStore.appOn() ? "开" : "关").append('\n');
         sb.append("叠层：").append(ToggleStore.overlayOn() ? "显示" : "隐藏").append('\n');
-        sb.append("状态：").append(Bus.status()).append('\n');
+
+        // ── 无障碍服务是否真的在跑 ──
+        //
+        // 为什么必须查：上面那两行只读 flag 文件，而 flag 和「服务有没有被系统
+        // 绑定」是两件独立的事。2026-11-27 踩到：无障碍注册被别的 App 挤掉
+        // （enabled_accessibility_services 里只剩一个健身 App），ReaderService
+        // 根本没绑定 → 浮层压根没创建，但界面照样显示「叠层：显示 / 弹窗已打开」。
+        // 用户看到的是一句彻底的谎话，还以为程序坏了。
+        //
+        // 判据用 isServiceRunning：ReaderService 在 onServiceConnected 时置位，
+        // onUnbind/onDestroy 清位。比读 Settings.Secure 准 —— 后者只是"注册过"，
+        // 不代表当前真的绑上了（绑定还要过一遍系统校验，可能失败）。
+        boolean alive = ReaderService.isServiceRunning();
+        if (!alive) {
+            sb.append("⚠ 无障碍服务未运行 —— 浮层不会出现\n")
+              .append("   去「设置 → 无障碍 → 答案助手」打开\n");
+        }
+        // 状态行：服务没跑时不能照抄 Bus.status()。
+        //
+        // Bus 里存的是「上次服务运行时写下的最后一句话」，服务解绑后不会自动清。
+        // 实测踩到：无障碍被关掉后，这里仍显示「a11y 已连接 · 音量加按一下识别」——
+        // 和上面那行「服务未运行」直接打架，用户不知道该信哪个。
+        // 以实时检测为准。
+        sb.append("状态：")
+          .append(alive ? Bus.status() : "服务未运行（上面的状态已过期）")
+          .append('\n');
         if (m != null && !m.answer.isEmpty()) {
             sb.append("来源：").append(m.source)
               .append("  题型：").append(m.type.isEmpty() ? "-" : m.type)

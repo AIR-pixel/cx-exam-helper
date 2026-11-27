@@ -14,7 +14,7 @@
  */
 
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +22,32 @@ import { pathToFileURL } from 'node:url';
 const PLUGIN_DIR = join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', '@dmh2002', 'dsh-connect-qoder',
 );
-const PLUGIN_LIB = join(PLUGIN_DIR, 'lib', 'host-heartbeat-_xDi4sbQ.js');
+
+/**
+ * 定位 host-heartbeat 模块。
+ *
+ * 为什么不能硬编码文件名：插件产物是带内容哈希的
+ * （host-heartbeat-<hash>.js），DSH 每次升级都会变。
+ * 2026-11-27 踩到：代码里写死 host-heartbeat-_xDi4sbQ.js，
+ * 升级后实际是 host-heartbeat-BrpIt64I.js → existsSync 失败 →
+ * 引擎静默降级到 heuristic（不走模型），而界面上一切正常，
+ * 只有 /health 里 engine 字段变成 heuristic 才看得出来。
+ *
+ * 按前缀匹配，取字典序最后一个（万一同时存在多个，新的哈希通常排后面）。
+ * 找不到时回退到旧路径，让错误信息里仍能显示预期位置。
+ */
+function findHeartbeatModule() {
+  const libDir = join(PLUGIN_DIR, 'lib');
+  try {
+    const hits = readdirSync(libDir)
+      .filter((f) => /^host-heartbeat-.*\.js$/.test(f))
+      .sort();
+    if (hits.length) return join(libDir, hits[hits.length - 1]);
+  } catch { /* 目录不存在，走下面的回退 */ }
+  return join(libDir, 'host-heartbeat-_xDi4sbQ.js');
+}
+
+const PLUGIN_LIB = findHeartbeatModule();
 const ACCOUNTS_CN = join(homedir(), '.dsh', '.qoder-accounts.cn.json');
 const ACCOUNTS_GLOBAL = join(homedir(), '.dsh', '.qoder-accounts.global.json');
 

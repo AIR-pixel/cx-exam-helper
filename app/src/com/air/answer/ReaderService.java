@@ -126,6 +126,26 @@ public class ReaderService extends AccessibilityService {
     /** 静态引用，供 Main 调 disableSelf() 真正注销无障碍 */
     private static volatile ReaderService sInstance;
 
+    /**
+     * 无障碍服务当前是否真的被系统绑定。
+     *
+     * 和 ToggleStore 的 flag 是两件独立的事：
+     *   flag      = 用户「想」让浮层显示
+     *   sRunning  = 服务真的在跑，浮层真的能创建
+     *
+     * 2026-11-27 踩到两者不一致：无障碍注册被别的 App 挤掉
+     * （enabled_accessibility_services 里只剩一个健身 App），ReaderService
+     * 没绑定、浮层没创建，但 Main 页照样显示「叠层：显示 / 弹窗已打开」——
+     * 用户看到的是彻底的谎话。
+     *
+     * 用 onServiceConnected / onUnbind / onDestroy 维护，比读 Settings.Secure
+     * 准：后者只表示"注册过"，不代表这次真的绑上了。
+     */
+    private static volatile boolean sRunning = false;
+
+    /** 供 Main 页查询：服务是否真的在跑 */
+    public static boolean isServiceRunning() { return sRunning; }
+
     /** 配置页用：立即撤掉已挂载的叠层（叠层层级高于普通 Activity，会盖住自己的 UI） */
     public static void hideOverlayNow() {
         AnswerOverlay o = sOverlay;
@@ -267,6 +287,7 @@ public class ReaderService extends AccessibilityService {
     @Override public void onServiceConnected() {
         super.onServiceConnected();
         Log.d(TAG, "connected");
+        sRunning = true;
 
         // 必须显式声明接收按键事件：a11y_config XML 里写 flagRequestFilterKeyEvents
         // 在部分 aapt2 版本上编不进去（实测 capabilities 仍为 1），代码里再补一刀。
@@ -1388,7 +1409,17 @@ public class ReaderService extends AccessibilityService {
         Log.d(TAG, "interrupted");
     }
 
+    @Override public boolean onUnbind(android.content.Intent intent) {
+        // 无障碍被系统解绑（用户在设置里关掉、或被别的服务挤掉）时，
+        // 浮层随之消失。sRunning 必须跟着变，否则 Main 页会继续谎报「叠层：显示」。
+        Log.d(TAG, "unbind");
+        sRunning = false;
+        return super.onUnbind(intent);
+    }
+
     @Override public void onDestroy() {
+        Log.d(TAG, "destroy");
+        sRunning = false;
         Bus.removeListener(busListener);
         if (overlay != null) overlay.hide();
         super.onDestroy();

@@ -3,6 +3,7 @@
  * test-core.mjs —— answer-core.mjs 离线单测
  * 用法: node test-core.mjs
  */
+import { readFileSync } from 'node:fs';
 import {
   normalizeLine, isNoise, cleanLines, matchOption, detectType, countBlanks,
   parseScreen, parseStructured, normalizeForHash, extractJson, lettersToIndices, parseAnswerText,
@@ -741,6 +742,49 @@ eq('超长文本不炸', (() => { try { parseScreen('长'.repeat(50000)); return
     stem: '第一次握手由谁发送 SYN 报文？', options: q.options, type: null,
   }), 'single');
 }
+
+// ══════════════ 引擎降级检测 ══════════════
+//
+// 2026-11-27 踩到：DSH 升级后 qoder 插件产物改名（host-heartbeat-<hash>.js），
+// 代码里写死的旧文件名 existsSync 失败 → 引擎静默降级 heuristic。
+// 界面上一切正常，但 heuristic 永远返回 A —— 答案全错且看不出来。
+//
+// 两层防御：
+//   1. engine-qoder 按前缀查找产物，不写死哈希
+//   2. 降级原因暴露到 /health.engineFallback，并写进浮层答案文字
+
+ok('engine-qoder：按前缀查找 host-heartbeat（不写死哈希）', () => {
+  const src = readFileSync(new URL('./engine-qoder.mjs', import.meta.url), 'utf8');
+  ok('有 readdirSync 扫描', src.includes('readdirSync'));
+  ok('有前缀正则', /host-heartbeat-\.\*\\?\.js/.test(src));
+  // 不该再出现「直接 join 一个写死的哈希文件名」这种写法
+  ok('PLUGIN_LIB 不是硬编码 join', !/const PLUGIN_LIB = join\(PLUGIN_DIR, 'lib', 'host-heartbeat-/.test(src));
+});
+
+ok('engine-qoder：能找到当前安装的产物', true, '');
+{
+  // 顶层 await 直接查，不走 ok() 的同步回调（ok 不支持 async）
+  const m = await import('./engine-qoder.mjs');
+  const a = m.qoderAvailable();
+  if (a.ok) {
+    ok('插件已定位', /host-heartbeat-.*\.js$/.test(a.plugin), a.plugin);
+  } else {
+    // 没 PAT 的机器上 a.ok 为 false 是正常的，但原因不能是路径问题
+    ok('不是插件路径问题', !/插件模块不存在/.test(a.reason), a.reason);
+  }
+}
+
+ok('answer-server：降级原因暴露到 /health', () => {
+  const src = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 engineFallbackReason 变量', src.includes('engineFallbackReason'));
+  ok('/health 返回 engineFallback', /engineFallback:\s*engineFallbackReason/.test(src));
+});
+
+ok('answer-server：降级时浮层标明原因', () => {
+  const src = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('降级答案带原因', /引擎降级：\$\{engineFallbackReason\}/.test(src));
+  ok('主动占位仍标「占位」', src.includes('占位，非真实作答'));
+});
 
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);

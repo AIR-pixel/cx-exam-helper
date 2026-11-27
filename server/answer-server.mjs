@@ -483,6 +483,16 @@ async function engineOpenAI(q) {
 const engineReq = (process.env.ANSWER_ENGINE || 'auto').toLowerCase();
 let engineMode = engineReq;
 let engine;
+/**
+ * 降级原因：非空表示「用户要的引擎没起来，退回占位引擎」。
+ *
+ * 为什么要单独留一份并暴露到 /health：降级只在服务端控制台打一行日志，
+ * 而用户看的是手机浮层 —— 浮层上 heuristic 的答案（永远 A）和真答案长得
+ * 一模一样，根本分辨不出来。2026-11-27 踩到：DSH 升级后 qoder 插件产物
+ * 改名（host-heartbeat-<hash>.js），existsSync 失败 → 静默降级 heuristic，
+ * 界面上一切正常，只是答案全是错的。
+ */
+let engineFallbackReason = '';
 
 if (engineReq === 'auto' || engineReq === 'qoder') {
   const avail = qoderAvailable('cn');
@@ -492,6 +502,7 @@ if (engineReq === 'auto' || engineReq === 'qoder') {
   } else {
     engine = engineHeuristic;
     engineMode = 'heuristic';
+    engineFallbackReason = avail.reason || '未知原因';
     console.log(`[engine] ${engineReq} -> heuristic (${avail.reason})`);
   }
 } else if (engineReq === 'openai') {
@@ -1064,7 +1075,17 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
 
   const srcTag = useVision ? 'vision' : engineMode;
   // 占位引擎要在浮层上明确标出来 —— 否则用户以为那是真答案。
-  const shown = isPlaceholderEngine ? `${rendered}（占位，非真实作答）` : rendered;
+  //
+  // 分两种说清：
+  //   · 主动选的（ANSWER_ENGINE=heuristic）→ 「占位，非真实作答」
+  //   · 降级来的（qoder 没起来）→ 带上具体原因，否则用户根本不知道
+  //     自己该去修插件路径/PAT。这是 2026-11-27 那次「答案全是 A」的教训。
+  let shown = rendered;
+  if (isPlaceholderEngine) {
+    shown = engineFallbackReason
+      ? `${rendered}（引擎降级：${engineFallbackReason}）`
+      : `${rendered}（占位，非真实作答）`;
+  }
   console.log(`[${srcTag}] ${q.type} q="${String(q.stem).slice(0, 40)}" raw="${raw.slice(0, 60)}" => ${shown}`);
   return { answer: shown, source: srcTag, question: q, structured, normalized };
 }
@@ -1226,6 +1247,9 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         engine: engineMode,
         requested: engineReq,
+        // 非空 = 降级了。手机端 / 管理页据此报警，别让人对着占位引擎的
+        // 假答案发呆（heuristic 永远返回 A，和真答案长得一样）。
+        engineFallback: engineFallbackReason || null,
         vision: {
           enabled: process.env.ANSWER_VISION !== '0',
           model: process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel',
