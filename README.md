@@ -125,21 +125,33 @@ powershell -ExecutionPolicy Bypass -File xposed\build-module.ps1
    - 弹窗开关：只隐藏浮层，读题/作答继续
    - 总开关：停掉整条读题链路并隐藏浮层
    - **切换方式（已实现，真机验证）**：LSPosed 模块 `xposed/VolKeyModule.java` hook
-     `system_server` 的 `PhoneWindowManager.interceptKeyBeforeQueueing`，双击音量键时
-     发广播给 `ToggleReceiver`。**手势全部集中在 Vol-，Vol+ 完全放行**：
+     `system_server` 的 `PhoneWindowManager.interceptKeyBeforeQueueing`，发广播给
+     `ToggleReceiver`。
 
-    | 手势 | 动作 |
-    |---|---|
-    | Vol- 双击 | 浮层显隐（读题/作答继续） |
-    | Vol- 三击 | 总开关（读题/浮层全停） |
-    | Vol- 按住 2s | 主动识别当前屏一次 |
-    | 单击（任一键） | 不拦截，正常调音量 |
+     | 手势 | 动作 |
+     |---|---|
+     | **Vol+ 单击（浮层开）** | **立即识别当前屏（视觉+快模型，4~5s）** |
+     | Vol+ 单击（浮层关） | 不拦截，正常调音量 |
+     | Vol- 双击 | 浮层显隐（读题/作答继续） |
+     | Vol- 三击 | 总开关（读题/浮层全停） |
+     | Vol- 按住 2s | 主动识别当前屏一次（旧入口，保留） |
 
+     - **Vol+ 单击为什么要看浮层状态**：Vol+ 单击是最常用的调音量动作，无条件拦截会让
+       音量没法加。而「浮层开着」= 用户明确在用这个工具，此时 Vol+ 才属于工具；浮层关掉
+       = 工具不在场，Vol+ 就该是普通音量键。这个判据自解释，不需要记「什么时候按一下有效」。
+     - **浮层状态怎么传给 system_server**：模块跑在 `system_server`，读不了 app 私有目录
+       （SELinux `app_data_file` 拒绝）。实测 `system` 读 `/data/data/.../overlay.flag`
+       → `Permission denied`，但读 `/data/local/tmp/xxx` → OK。所以 app 把状态写到
+       `/data/local/tmp/cx-ovstate`（`shell_data_file` 标签），模块读它。
+       注意 `/data/local/tmp` 目录本身是 `drwxrwx--x`（只有 shell 能写），app 直接创建会
+       `EACCES` —— 必须**预创建 + `chmod 666`**（已存在的文件权限够即可）。app 无 root
+       做不到，所以 `start.cmd` 里有幂等的一步代劳。
      - 为什么不用 a11y `onKeyEvent`：实测 HyperOS 不向无障碍服务派发按键，`getevent`/
        `sendevent` 也抓不到（事件被 system_server 消费），只有 hook 按键分发层可靠。
-     - 部署：模块的 LSPosed scope **必须包含 `system`**（不是 `android`），且改完要重启；
-       重装模块后 apk_path 会变，需用 `scripts/fix_scope.py` + `putdb.sh` 修 LSPosed DB。
-     - 实测日志：`[VolKey] double UP → broadcast sent: overlay → AnsToggle: overlay -> false`。
+     - 部署：模块的 LSPosed scope **必须包含 `system`**（不是 `android`），且改完要重启
+       zygote；重装模块后 apk_path 会变，需用 `scripts/fix_scope.py` + `putdb.sh` 修 LSPosed DB。
+     - 实测日志：`[VolKey] Vol+ tap #1 overlay=true → volume restored → single (overlay on)
+       -> fast scan → broadcast sent: fast`。
 
 3. **图片题 OCR 兜底**：a11y 重试耗尽仍读不到时，root `screencap` → base64 → `POST /answer{image}`
    → PC 端 Python RapidOCR（`server/ocr_server.py`，`127.0.0.1:18890`）识别成文字进同一条解析管线。
@@ -297,7 +309,114 @@ USB `adb reverse` 只适合同机调试。异地场景改成**手机直连 PC �
 摄像头抓拍、人脸、截屏、IP/地区、网络连通性（错误码 106/105），**未见 VPN 网卡/进程检测**。
 关键是不开 Exit Node，学习通看到的公网 IP 不变；再用 split-tunneling 排除学习通即万无一失。
 
-### 快速跑（PC 端 · 纯命令行）
+## 从零开始启动（完整清单）
+
+按顺序做，每步都有验收方法。**首次部署**和**日常重启**分开看。
+
+### A. 首次部署（只做一次）
+
+| # | 做什么 | 命令 / 操作 | 验收 |
+|---|---|---|---|
+| 1 | 装 Node ≥ 20 | https://nodejs.org | `node -v` |
+| 2 | 装 Python + OCR 依赖 | `pip install rapidocr_onnxruntime` | `python -c "import rapidocr_onnxruntime"` 无报错 |
+| 3 | 手机开 USB 调试 + root | 开发者选项 → USB 调试 | `adb devices` 看到设备 |
+| 4 | 装 LSPosed（Zygisk 版） | Magisk / KernelSU 里刷 | 管理器能打开 |
+| 5 | 编译并装 app | `powershell -File app\build.ps1`<br>`adb install -r app\build\answer-app\signed.apk` | `adb shell pm list packages \| grep mpprobe` |
+| 6 | 编译并装音量键模块 | `powershell -File xposed\build-module.ps1`<br>`adb install -r xposed\build\signed.apk` | 见下面「模块 scope」 |
+| 7 | **配模块 scope** | LSPosed 管理器 → 模块 → 勾选作用域 **`系统框架`**（`system`，**不是 `android`**） | 见下面「scope 修法」 |
+| 8 | 重启手机 | — | 模块 hook 只在 zygote 起来时加载 |
+
+**模块 scope 修法（第 7 步）**
+
+重装模块后 APK 路径会变，LSPosed DB 里的 `apk_path` 会失效、模块静默不加载。可靠做法：
+
+```bash
+# 1. 拉 DB
+adb push scripts/db-pull.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/db-pull.sh"
+adb pull /sdcard/mc3.db .cache/mc3.db
+
+# 2. 改 apk_path + 确保 scope 有 system
+#    （先从 adb shell dumpsys package com.air.skipmodule | grep codePath 拿真实路径）
+python scripts/fix_scope.py .cache/mc3.db <真实apk路径>
+
+# 3. 推回
+adb push .cache/mc3.db /data/local/tmp/mc5.db
+adb push scripts/putdb.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/putdb.sh"
+```
+
+> 也可以直接在 LSPosed 管理器里手动开关一次作用域，多数情况够用；DB 脚本是它失灵时的后手。
+
+### B. 日常启动（每次开机后）
+
+**PC 端一条命令搞定：**
+
+```cmd
+start.cmd
+```
+
+它按顺序做 7 件事（脚本里已幂等，重复跑无副作用）：
+
+| 步骤 | 动作 | 失败时的影响 |
+|---|---|---|
+| 1 | 查 Node | 直接退出 |
+| 2 | 查 Python | OCR 不可用，图片题退回视觉模型 |
+| 3 | 起 OCR `:18890` | 同上 |
+| 4 | 起 manager `:18889` + 校正 `bind=0.0.0.0` | 手机 WiFi 连不上 |
+| 5 | 起 answer `:18888` | 全链路不通 |
+| 6 | `adb reverse tcp:18888` | 只能走 WiFi，不能走 USB |
+| 7 | 预创建 `/data/local/tmp/cx-ovstate` + `chmod 666` | **Vol+ 单击失效**（模块读不到浮层状态，会当浮层关着放行） |
+
+跑完浏览器自动打开 http://127.0.0.1:18889 管理页。
+
+**手机端（每次装完 app 或重启后都要做）：**
+
+```bash
+# 1. 开无障碍 —— 重装 app 会清掉这个授权，必须重设
+adb shell su -c "settings put secure enabled_accessibility_services com.air.mpprobe/com.air.mpprobe.ReaderService"
+adb shell su -c "settings put secure accessibility_enabled 1"
+
+# 2. 恢复浮层开关（flag 文件优先于 SharedPreferences）
+adb shell su -c "echo 1 > /data/data/com.air.mpprobe/files/overlay.flag"
+adb shell su -c "echo 1 > /data/data/com.air.mpprobe/files/app.flag"
+
+# 3. 填 PC 地址（二选一）
+#    USB：走 reverse
+adb shell su -c "echo -n http://127.0.0.1:18888/answer > /data/data/com.air.mpprobe/files/endpoint.txt"
+#    WiFi：填 PC 的真实局域网 IP（start.cmd 结尾会打印）
+```
+
+**验收：**
+
+```bash
+# PC 侧
+curl http://127.0.0.1:18888/health          # {"ok":true,...}
+curl http://127.0.0.1:18889/api/status      # manager 正常
+
+# 手机侧
+adb shell "curl -s -m 5 http://127.0.0.1:18888/health"   # 走 reverse 时应返回同样 JSON
+
+# 模块是否加载（关键，没这行音量键手势全废）
+adb logcat -d | grep VolKey
+#   期望：loaded in android (system_server) / hooked interceptKeyBeforeQueueing /
+#         hooked interceptKeyForDispatching / hooks installed
+```
+
+### C. 常见坑（都是真机踩过的）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 手机「连接失败」 | PC 的 WLAN IP 变了（DHCP） | 用 `start.cmd` 结尾打印的新 IP，或改走 USB reverse |
+| 手机「连接失败」 | answer-server 只绑了 `127.0.0.1` | `start.cmd` 已自动校正 bind；手动改管理页 →「手机连接」→ `0.0.0.0` |
+| 手机「连接失败」 | endpoint 填了 `169.254.x`（Tailscale/链路本地） | 换成 `10.x` / `192.168.x` |
+| Vol+ 单击没反应 | 模块没加载 / scope 错 / 没重启 | 查 `adb logcat \| grep VolKey`，按 A-7 修 scope 后重启 |
+| Vol+ 单击没反应 | `/data/local/tmp/cx-ovstate` 不存在或权限不对 | 跑一遍 `start.cmd`，或手动 `chmod 666` |
+| Vol+ 单击没反应 | 浮层是关着的（这是设计行为） | Vol-×2 打开浮层 |
+| 重装 app 后完全不动 | 无障碍授权被清 | 重跑 B 的第 1 步 |
+| 浮层贴出桌面天气/聊天列表 | 视觉把非题目页当题目（已修，2026-11-26） | 确认服务端是新版；`parseVisionFull` 有 `notQuestion` 闸门 |
+| WiFi 重启后没自动连 | zygote 重启不恢复 WiFi | `adb shell su -c "svc wifi enable"` |
+| `node vision-only.mjs` 报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` | 少了 loader | 必须 `node --import ./dsh-resolve-register.mjs`，且 `cd server` |
+
+### 快速跑（PC 端 · 纯命令行，不用 start.cmd）
 
 ```bash
 # 1. 起答题服务（需 Node ≥ 18）
