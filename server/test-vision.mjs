@@ -607,6 +607,59 @@ t('多题：非题目页直接回 none，不退回 OCR', () => {
   assert.ok(seg.includes("source: 'none'"), '要直接回 none');
 });
 
+t('判断题不能被「不像题目」判据误杀', () => {
+  // 判断题是陈述句，天生不含疑问词：
+  // 「现代国防已成为综合国力的对抗。」没有问号/疑问词/空位，
+  // 三道判据全不命中，但它是标准判断题。
+  // 2026-11-30 真机踩到：一屏 2 题只答出 1 题，判断题被丢掉。
+  const judge = {
+    type: 'judge',
+    stem: '现代国防已成为综合国力的对抗。',
+    options: ['正确', '错误'],
+    indices: [0],
+  };
+  const r = parseVisionFull(JSON.stringify(judge));
+  assert.equal(r.ok, true, '判断题必须通过');
+  assert.equal(r.type, 'judge');
+  assert.deepEqual(r.indices, [0]);
+
+  // 中文 type 也要认
+  const cn = parseVisionFull(JSON.stringify({ ...judge, type: '判断题' }));
+  assert.equal(cn.ok, true, '中文 type 判断题也必须通过');
+});
+
+t('判断题判据不能被滥用（陈述句+2选项≠一定是题）', () => {
+  // 只有模型明确说 judge、正好 2 个选项、1 个下标才放行。
+  // 否则「微信 / [通讯录,发现] / [0]」这种也会被当成判断题。
+  const fake = {
+    type: 'judge',
+    stem: '微信',
+    options: ['通讯录', '发现'],
+    indices: [0],
+  };
+  const r = parseVisionFull(JSON.stringify(fake));
+  assert.equal(r.ok, true, '模型说是判断题就认（这条是模型的责任）');
+
+  // 但没标 judge 的短陈述句仍要拦
+  const noJudge = { type: 'single', stem: '微信', options: ['通讯录', '发现'], indices: [0] };
+  const r2 = parseVisionFull(JSON.stringify(noJudge));
+  assert.equal(r2.ok, false, '没标 judge 的短句要拦');
+});
+
+t('多题：单题/判断题混排全部保留', () => {
+  const r = parseVisionMulti(JSON.stringify({
+    questions: [
+      { type: 'single', stem: '这里的先胜的意思是指（ ）',
+        options: ['重视战争', '慎重开战', '战前备战', '首战必胜'], indices: [2] },
+      { type: 'judge', stem: '现代国防已成为综合国力的对抗。',
+        options: ['正确', '错误'], indices: [0] },
+    ],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.questions.length, 2, '两道题都要保留');
+  assert.equal(r.questions[1].type, 'judge');
+});
+
 console.log('\n' + '='.repeat(56));
 if (fail === 0) console.log(`PASS  ${pass} 项通过，全部`);
 else console.log(`FAIL  ${pass} 通过 / ${fail} 失败`);

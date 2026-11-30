@@ -47,6 +47,19 @@ public final class AnswerOverlay {
     private static final float OUTLINE_R = 8f;
     // 窗口高度上限：短答案自动包内容（WRAP），超长答案封顶后内部自动滚动
     private static final int MAX_ANSWER_HEIGHT = 480;
+
+    /**
+     * 多题时的高度上限。
+     *
+     * 一屏 2~5 道题时，答案文本是 "1. C …\n2. A …\n3. …"，行数多。
+     * 用 MAX_ANSWER_HEIGHT(480dp) 会向上顶到屏幕中部，把上面那几道题的
+     * 题干和选项盖住 —— 下次识别时模型看到被遮挡的画面，可能把题判成
+     * 「不完整」而跳过（2026-11-30 真机踩到：一屏 2 题只答出 1 题）。
+     *
+     * 压到 260dp：约能显示 5~6 行（足够 5 道题的一行答案），
+     * 超出部分内部滚动。贴底 + 更矮，就不会盖住题目区。
+     */
+    private static final int MAX_ANSWER_HEIGHT_MULTI = 260;
     /** 空态答案区最小高度（dp）：保证浮层挂上时是一块看得见的实体，不是一条线 */
     private static final int EMPTY_MIN_H = 56;
     /** 空态提示文案：自解释，用户一眼看出「在，只是还没读到题」 */
@@ -237,6 +250,9 @@ public final class AnswerOverlay {
             if (hasAnswer) {
                 answerView.setText(m.answer);
                 answerView.setGravity(android.view.Gravity.START);
+                // 多题时压矮，避免向上盖住题目区（见 MAX_ANSWER_HEIGHT_MULTI）
+                answerView.setMaxHeight(dp(m.count > 1
+                        ? MAX_ANSWER_HEIGHT_MULTI : MAX_ANSWER_HEIGHT));
                 setAnswerHeight(android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             } else {
                 answerView.setText(EMPTY_HINT);
