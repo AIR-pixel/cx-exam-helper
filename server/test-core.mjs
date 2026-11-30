@@ -925,6 +925,28 @@ ok('真题 + 有选项 → 仍是题目', () => {
   }
 });
 
+// ══════════════ review 2026-11-30：请求体读取 ══════════════
+//
+// 三个坑：上限 4MB 太小、逐 chunk toString 切坏 UTF-8、超限时 destroy 不给 JSON。
+
+ok('readBody 上限够大且不再逐 chunk 解码', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  // 上限必须够：1080×2400 PNG base64 后 4MB+，实测被拒过
+  ok('上限 ≥ 16MB', /MAX_BODY_BYTES\s*=\s*24\s*\*\s*1024\s*\*\s*1024/.test(srv),
+    '一张整屏 PNG base64 后 4MB+，4e6 的老上限会拒掉合法请求');
+  // 逐 chunk body += c 会切坏跨 64KB 边界的多字节字符
+  ok('用 Buffer 数组拼接', srv.includes('chunks.push(c)') && srv.includes('Buffer.concat(chunks)'));
+  ok('不再逐 chunk toString', !/body\s*\+=\s*c;/.test(srv));
+  // 超限要给 JSON 而不是直接断连
+  ok('413 带 statusCode', srv.includes('err.statusCode = 413'));
+});
+
+ok('响应头已发出时不再 writeHead', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('catch 里判 headersSent', srv.includes('if (!res.headersSent)'));
+  ok('catch 用 e.statusCode', srv.includes('e && e.statusCode ? e.statusCode : 500'));
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

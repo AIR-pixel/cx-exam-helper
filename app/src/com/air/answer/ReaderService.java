@@ -33,7 +33,6 @@ public class ReaderService extends AccessibilityService {
     private static final String TAG = "AnsReader";
     private static final int DEBOUNCE_MS = 250;
     private static final int MIN_TEXT_LEN = 6;
-
     /**
      * 「有实质文字」的汉字门槛。
      *
@@ -48,6 +47,25 @@ public class ReaderService extends AccessibilityService {
     private static final int MIN_HAN_LEN = 6;
     private static final int MAX_ATTEMPTS = 6;
     private static final int RETRY_STEP_MS = 400;
+
+    /**
+     * 截图文件大小上限。
+     *
+     * 一张 1080×2400 的 PNG 正常 200KB~2MB。超过 8MB 说明抓到了异常内容
+     * （比如 screencap 把整块显存都吐出来了，或文件系统出错）。
+     * 硬读会 OOM，而 OOM 会让 finally 不执行、inFlight 永久 true，
+     * 之后所有扫描静默 —— 这个死法在 87-95 行的注释里已经承认过。
+     */
+    private static final long MAX_SCREENSHOT_BYTES = 8L * 1024 * 1024;
+
+    /**
+     * 截图上送前的目标宽度。
+     *
+     * 屏幕本身 1080×2400，缩到 1080 宽不损失任何信息；
+     * JPEG 85% 后约 300~500KB，base64 后 400~700KB，
+     * 远低于服务端 24MB 上限，也不会卡在原来 4MB 的边界上。
+     */
+    private static final int TARGET_SCREEN_WIDTH = 1080;
 
     // 音量键双击开关
     private static final long DOUBLE_TAP_MS = 500;   // 两次短按间隔上限
@@ -202,9 +220,24 @@ public class ReaderService extends AccessibilityService {
     }
 
     private void doForceScan(boolean fast, String vision) {
+        // 总开关关着就什么都不做。
+        //
+        // review 2026-11-30（C11）：Xposed 侧原来只看 overlay 不看 app，
+        // Vol+ 在「应用已暂停」状态下仍会发广播，这里也不检查 appOn()，
+        // 结果是截图和上传继续发生，而 UI 上写着「应用已暂停」。
+        // Xposed 侧已补 isAppOn()，这里再加一道 —— 双保险，
+        // 因为广播也可能来自 ToggleReceiver 的 which=scan。
+        if (!ToggleStore.appOn()) {
+            Log.d(TAG, "force scan ignored: app off");
+            Bus.publishStatus("应用已暂停（Vol-×3 恢复）", "off");
+            return;
+        }
         // 用户主动按的，不受冷却限制，但也要避开正在飞的请求
         if (inFlight && System.currentTimeMillis() - inFlightSince < IN_FLIGHT_TIMEOUT_MS) {
-            Bus.publishStatus("正在作答中，请稍候…", "busy");
+            // 不丢弃：记下 deferredScan，让当前请求结束后补跑一次。
+            // 原来这里直接 return，用户按了没反应，浮层停在「正在作答中」。
+            deferredScan = true;
+            Bus.publishStatus("正在作答中，稍后自动补扫", "busy");
             return;
         }
         inFlight = false; inFlightSince = 0;          // 超时或残留状态，强制放行
@@ -409,6 +442,20 @@ public class ReaderService extends AccessibilityService {
         long now = System.currentTimeMillis();
         if (now - lastScanStartAt < SCAN_MIN_INTERVAL_MS) {
             Log.d(TAG, "scheduleScan throttled (" + (now - lastScanStartAt) + "ms)");
+            // 被节流吞掉的这次调用不能就这么算了。
+            //
+            // review 2026-11-30（C5）：flushDeferredScan 先清 deferredScan
+            // 再调 scheduleScan，如果这里直接 return，补扫就永久丢失。
+            // 题库缓存命中（300ms 返回）时翻页正好落在这个窗口里，
+            // 而图片题翻页不产生任何 a11y 事件 → 彻底静默，必须手动切页。
+            //
+            // 重新挂上标志，并精确补排一次到节流窗口之后。
+            deferredScan = true;
+            if (pending == null) {
+                long wait = SCAN_MIN_INTERVAL_MS - (now - lastScanStartAt) + 20;
+                pending = new Runnable() { public void run() { pending = null; scan(); } };
+                h.postDelayed(pending, Math.max(50, wait));
+            }
             return;
         }
         lastScanStartAt = now;
@@ -951,7 +998,25 @@ public class ReaderService extends AccessibilityService {
 
     private void handleWithOcr(final String a11yText, final boolean force, final boolean fast,
                                final String vision) {
-        if (inFlight) return;
+        // 有请求在飞时不能静默丢弃。
+        //
+        // review 2026-11-30 发现（C4 严重）：
+        // 原来的 `if (inFlight) return;` 直接 return，**不设 deferredScan**。
+        // 而 force 标志在 attempt() 里已经被清零了（559-564 行），
+        // doForceScan 的 1.5s 兜底检查的正是 forceNext —— 此时已是 false，
+        // 不会补扫。结果：用户按了 Vol+，请求凭空消失，
+        // 浮层永久停在「正在识别当前页面…」，之后不再有任何状态更新。
+        //
+        // 现在：设 deferredScan 让请求在上一轮结束后补跑，
+        // 并且 force 时立刻给用户一个可见的状态，别让它停在「正在识别」。
+        if (inFlight) {
+            Log.d(TAG, "OCR busy, defer (force=" + force + ")");
+            deferredScan = true;
+            if (force) {
+                Bus.publishStatus("上一轮还没结束，稍后自动补扫", "wait");
+            }
+            return;
+        }
         // 同一屏不重复截屏 OCR。
         // 轮询每 2.5s 一跳，若每次都 hide→screencap→show，叠层会不停闪，
         // 而且 hide/show 是 UI 线程异步的，交错执行会让叠层停在隐藏状态
@@ -1062,16 +1127,70 @@ public class ReaderService extends AccessibilityService {
         } }).start();
     }
 
-    /** root screencap → PNG → base64（约 0.3~1s） */
+    /**
+     * root screencap → PNG → base64（约 0.3~1s）
+     *
+     * review 2026-11-30 修掉的坑：
+     *
+     * 1. waitFor() 无超时（C2 严重）。
+     *    Magisk 弹 root 授权框没人点、或 su daemon 卡住时，waitFor() 永久阻塞。
+     *    这条线程死了之后 finally 不执行 → inFlight 永久 true →
+     *    90s 自愈只看时间戳救不了 → 之后所有扫描静默，只能杀进程。
+     *    改成 waitFor(5s)，超时 destroy() 并返回 null。
+     *
+     * 2. 临时文件固定路径（C16 中等）。
+     *    所有截图都写同一个文件，两个请求重叠时 A 删文件、B 正在读 →
+     *    用户看到「截屏失败（需 root）」，而 root 明明是好的。
+     *    改成带 nanoTime 的唯一文件名，delete() 放 finally。
+     *
+     * 3. 图片太大（S13 相关）。
+     *    1080×2400 的 PNG base64 后 4MB+，服务端 4MB 上限直接拒 →
+     *    手机端收到 EOFException，显示「PC 连接失败」。
+     *    改成缩到 1080 宽 + JPEG 85%，体积降到 300~500KB。
+     *    视觉模型看 1080 宽的图完全够（原图也就 1080 宽）。
+     */
     private static String captureScreenBase64() {
-        String pngPath = "/data/local/tmp/ansreader-ocr.png";
+        // 唯一文件名：避免并发请求互相踩
+        final String pngPath = "/data/local/tmp/ansreader-" + System.nanoTime() + ".png";
+        java.io.File f = new java.io.File(pngPath);
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{
+            p = Runtime.getRuntime().exec(new String[]{
                     "su", "-c", "screencap -p " + pngPath + " && chmod 666 " + pngPath});
-            p.waitFor();
-            java.io.File f = new java.io.File(pngPath);
+
+            // 必须带超时。su 卡住时 waitFor() 会永久阻塞这条线程。
+            boolean finished = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                Log.w(TAG, "screencap timeout (su blocked?), destroy");
+                p.destroy();
+                return null;
+            }
+            if (p.exitValue() != 0) {
+                Log.w(TAG, "screencap exit=" + p.exitValue());
+                return null;
+            }
+
             if (!f.exists() || f.length() <= 0) return null;
-            byte[] b = new byte[(int) f.length()];
+            long len = f.length();
+            if (len > MAX_SCREENSHOT_BYTES) {
+                // 一张 PNG 正常 200KB~2MB。超过 8MB 说明抓到了异常内容，
+                // 硬读会 OOM，而 OOM 让 finally 不执行、inFlight 永久 true。
+                Log.w(TAG, "screencap too large: " + len + " bytes, refuse");
+                return null;
+            }
+
+            // 解码 → 缩放 → JPEG 压缩。
+            // 不压缩的话 base64 有 4MB+，超过服务端上限。
+            try {
+                String jpegB64 = shrinkToJpegBase64(f);
+                if (jpegB64 != null) return jpegB64;
+                Log.w(TAG, "shrink failed, fall back to raw PNG");
+            } catch (Throwable t) {
+                Log.w(TAG, "shrink threw, fall back to raw PNG", t);
+            }
+
+            // 兜底：缩图失败就发原始 PNG（服务端上限已提到 24MB）
+            byte[] b = new byte[(int) len];
             java.io.FileInputStream fis = new java.io.FileInputStream(f);
             try {
                 int off = 0;
@@ -1081,11 +1200,67 @@ public class ReaderService extends AccessibilityService {
                     off += r;
                 }
             } finally { fis.close(); }
-            f.delete();
             return android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            Log.w(TAG, "screencap interrupted");
+            return null;
         } catch (Throwable t) {
             Log.w(TAG, "captureScreenBase64 failed", t);
             return null;
+        } finally {
+            // 无论成功失败都清掉临时文件
+            try { f.delete(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /**
+     * PNG 文件 → 缩到 1080 宽 → JPEG 85% → base64。
+     *
+     * 为什么要缩：服务端要 base64 后 4MB+ 的图，HTTP 层容易卡在边界；
+     * 视觉模型看 1080 宽也完全够（屏幕本身 1080×2400）。
+     *
+     * @return base64；失败返回 null（调用方退回原始 PNG）
+     */
+    private static String shrinkToJpegBase64(java.io.File png) {
+        android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(png.getAbsolutePath(), opts);
+        int w = opts.outWidth;
+        int h = opts.outHeight;
+        if (w <= 0 || h <= 0) return null;
+
+        // 只缩小不放大
+        int sample = 1;
+        while (w / sample > TARGET_SCREEN_WIDTH * 2) sample *= 2;
+
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = sample;
+        android.graphics.Bitmap bm = android.graphics.BitmapFactory.decodeFile(
+                png.getAbsolutePath(), opts);
+        if (bm == null) return null;
+
+        android.graphics.Bitmap scaled = bm;
+        try {
+            if (bm.getWidth() > TARGET_SCREEN_WIDTH) {
+                int nh = (int) (bm.getHeight() * (TARGET_SCREEN_WIDTH / (float) bm.getWidth()));
+                scaled = android.graphics.Bitmap.createScaledBitmap(
+                        bm, TARGET_SCREEN_WIDTH, Math.max(1, nh), true);
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            try {
+                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bos);
+            } finally {
+                try { bos.close(); } catch (java.io.IOException ignored) { }
+            }
+            byte[] jpg = bos.toByteArray();
+            Log.d(TAG, "screencap shrunk: " + bm.getWidth() + "x" + bm.getHeight()
+                    + " -> " + scaled.getWidth() + "x" + scaled.getHeight()
+                    + " " + (jpg.length / 1024) + "KB");
+            return android.util.Base64.encodeToString(jpg, android.util.Base64.NO_WRAP);
+        } finally {
+            if (scaled != bm) { try { scaled.recycle(); } catch (Throwable ignored) {} }
+            try { bm.recycle(); } catch (Throwable ignored) {}
         }
     }
 

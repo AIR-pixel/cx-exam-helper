@@ -253,6 +253,13 @@ public class VolKeyModule implements IXposedHookLoadPackage {
                 // 缓存到字段避免 UP 时再读一次文件。
                 volUpSavedVolume = readMusicVolume();
                 volUpOverlayAtDown = isOverlayOn();
+                // 总开关也要看。
+                //
+                // review 2026-11-30（C11）：原来只看 overlay。Vol-×3 关掉总开关后
+                // （app=0 但 overlay=1）Vol+ 仍被拦截、音量被回滚、广播照发、
+                // doForceScan 照跑 → 截图和上传继续发生，
+                // 而 UI 上写着「应用已暂停」。用户以为收手了，其实一直在传图。
+                volUpAppAtDown = isAppOn();
             }
             return;
         }
@@ -261,20 +268,35 @@ public class VolKeyModule implements IXposedHookLoadPackage {
 
         volUpTapCount++;
         XposedBridge.log(TAG + " Vol+ tap #" + volUpTapCount
-                + " overlay=" + volUpOverlayAtDown);
+                + " overlay=" + volUpOverlayAtDown + " app=" + volUpAppAtDown);
 
         cancelUpTapDispatch();
 
-        // 浮层存在 → 立即触发，不等点击窗口。
+        // 浮层存在 **且总开关打开** → 立即触发，不等点击窗口。
         // 不等的原因：单击就是最终意图，没有"可能要按第二下"的歧义了。
         // 等 500ms 会让用户觉得按了没反应。
-        if (volUpOverlayAtDown) {
+        //
+        // 总开关必须一起判（review 2026-11-30 C11）：
+        // Vol-×3 关掉总开关后 overlay 仍是 1，如果只看 overlay，
+        // Vol+ 会继续触发截图上传，而 UI 上写着「应用已暂停」。
+        if (volUpOverlayAtDown && volUpAppAtDown) {
             volUpTapCount = 0;
             lastFireUp = now;
             restoreVolUpVolume();
             vibrate();
-            XposedBridge.log(TAG + " Vol+ single (overlay on) -> fast scan");
+            XposedBridge.log(TAG + " Vol+ single (overlay+app on) -> fast scan");
             sendBroadcast("fast");
+            return;
+        }
+
+        // 总开关关着 → 也要回滚音量。
+        // 否则「应用已暂停」状态下按 Vol+ 音量会真的 +1，和普通音量键行为不一致，
+        // 用户会以为功能还活着。
+        if (volUpOverlayAtDown && !volUpAppAtDown) {
+            volUpTapCount = 0;
+            lastFireUp = now;
+            restoreVolUpVolume();
+            XposedBridge.log(TAG + " Vol+ single (app off) -> swallow, keep volume");
             return;
         }
 
@@ -292,6 +314,8 @@ public class VolKeyModule implements IXposedHookLoadPackage {
 
     /** DOWN 时缓存的浮层状态（同一次按压内不变） */
     private static volatile boolean volUpOverlayAtDown = false;
+    /** 总开关状态，DOWN 时读一次缓存（同 overlay 的理由） */
+    private static volatile boolean volUpAppAtDown = false;
 
     /**
      * 读 app 写来的浮层状态。
@@ -305,26 +329,86 @@ public class VolKeyModule implements IXposedHookLoadPackage {
      *
      * 读不到时返回 false（保守：宁可让 Vol+ 当普通音量键，也不要误拦）。
      */
-    private static boolean isOverlayOn() {
+    /**
+     * 总开关（app=）。
+     *
+     * review 2026-11-30（C11）：原来只有 isOverlayOn()，Vol+ 完全不看总开关，
+     * 导致「应用已暂停」状态下仍在截图上传。这个函数补上那一半。
+     *
+     * 语义和 overlay 不同：文件里没有 app= 这一行时按「开」处理
+     * （兼容老版本写的、只有 overlay= 的文件），否则升级后会突然全失效。
+     */
+    private static boolean isAppOn() {
         try {
             java.io.File f = new java.io.File(SHARED_STATE);
-            if (!f.exists()) return false;
-            // 文件很小（几十字节），直接读
+            if (!f.exists()) return true;   // 没状态文件 = 没关过，按开
             byte[] buf = new byte[256];
             int n;
             java.io.FileInputStream fis = new java.io.FileInputStream(f);
             try { n = fis.read(buf); } finally { fis.close(); }
-            if (n <= 0) return false;
+            if (n <= 0) return true;
+            String s = new String(buf, 0, n, "UTF-8");
+            int i = s.indexOf("app=");
+            if (i < 0) return true;          // 老格式没有 app= → 按开
+            int p = i + "app=".length();
+            if (p >= s.length()) return true;
+            return s.charAt(p) == '1';
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " read app state err: " + t);
+            return true;
+        }
+    }
+
+    /**
+     * 解析跨进程状态文件。
+     *
+     * review 2026-11-30（C3）：原来找不到 "overlay=" 就直接返回 false，
+     * 而写侧是「truncate 后 write」，两者之间的窗口里文件是空的。
+     * 那一刻按 Vol+ 就会读成「浮层关着」→ 放行成普通音量键 → 功能静默失效。
+     *
+     * 写侧已改成 temp + renameTo 原子替换，正常不会再读到半截。
+     * 这里再加一层兜底：解析不出结果时，如果文件在最近 10 秒内被改过，
+     * 就沿用上次成功解析的值 —— 宁可短暂用旧值，也不要静默失效。
+     */
+    private static Boolean lastOverlayState = null;
+
+    private static boolean isOverlayOn() {
+        try {
+            java.io.File f = new java.io.File(SHARED_STATE);
+            if (!f.exists()) return false;
+            byte[] buf = new byte[256];
+            int n;
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            try { n = fis.read(buf); } finally { fis.close(); }
+            if (n <= 0) return staleFallback(f, "empty file");
             String s = new String(buf, 0, n, "UTF-8");
             // 解析 "overlay=1\napp=1"
             int i = s.indexOf("overlay=");
-            if (i < 0) return false;
+            if (i < 0) return staleFallback(f, "no overlay= key");
             int p = i + "overlay=".length();
-            return p < s.length() && s.charAt(p) == '1';
+            if (p >= s.length()) return staleFallback(f, "truncated after overlay=");
+            boolean on = s.charAt(p) == '1';
+            lastOverlayState = on;   // 记住成功解析的值
+            return on;
         } catch (Throwable t) {
             XposedBridge.log(TAG + " read state err: " + t);
-            return false;
+            return lastOverlayState != null ? lastOverlayState : false;
         }
+    }
+
+    /**
+     * 读到不完整内容时的兜底：文件刚被改过（说明正在写）就用上次的值。
+     * 超过 10 秒还是坏的，说明真的坏了，返回 false 让功能退化成普通音量键
+     * 总比一直劫持用户的音量键好。
+     */
+    private static boolean staleFallback(java.io.File f, String why) {
+        long age = System.currentTimeMillis() - f.lastModified();
+        if (lastOverlayState != null && age < 10000) {
+            XposedBridge.log(TAG + " state unreadable (" + why + "), use last=" + lastOverlayState);
+            return lastOverlayState;
+        }
+        XposedBridge.log(TAG + " state unreadable (" + why + "), age=" + age + "ms, treat as off");
+        return false;
     }
 
     /** Vol+ 短按计数器 */

@@ -123,19 +123,55 @@ public final class ToggleStore {
      *   overlay=1
      *   app=1
      */
+    /**
+     * 写跨进程状态文件。
+     *
+     * review 2026-11-30（C3）：原来用 `new FileOutputStream(f, false)` 先
+     * truncate 再 write，truncate 和 write 之间文件是空的或半截的，而
+     * system_server 侧找不到 "overlay=" 就返回 false → Vol+ 被当普通音量键
+     * 放行，功能静默失效。
+     *
+     * ⚠️ 这里不能用「临时文件 + renameTo」。
+     * /data/local/tmp 是 drwxrwx--x，app（uid 10225）只有执行/进入权限，
+     * **不能创建新文件**，只能写已存在且 chmod 666 的文件。
+     * 实测：`cx-ovstate.tmp: open failed: EACCES (Permission denied)`。
+     *
+     * 所以改成「原地覆盖 + 内容自校验」：
+     *   1. 先写一个完整、可解析的内容（不 truncate，用 setLength 之后整体写）
+     *   2. 内容一次 write 落盘，正常情况下不会出现半截
+     *   3. 读侧（VolKeyModule）有 10 秒 mtime 兜底，万一读到半截会沿用上次值
+     *
+     * 顺序也有讲究：先写 overlay 行再写 app 行 —— 读侧先找 "overlay="，
+     * 保证它命中时后面的内容已经写完了。
+     */
     private static void writeSharedState() {
+        File f = new File(SHARED_STATE);
         try {
-            File f = new File(SHARED_STATE);
-            // 先用 shell 可写的目录；文件不存在时 app 有权限创建（目录 0777）
-            try (FileOutputStream fos = new FileOutputStream(f, false)) {
-                String s = "overlay=" + (overlayOn ? "1" : "0")
-                        + "\napp=" + (appOn ? "1" : "0") + "\n";
-                fos.write(s.getBytes(StandardCharsets.UTF_8));
+            String s = "overlay=" + (overlayOn ? "1" : "0")
+                    + "\napp=" + (appOn ? "1" : "0") + "\n";
+            byte[] b = s.getBytes(StandardCharsets.UTF_8);
+
+            // 不用 FileOutputStream(f, false)：它先 truncate，中间窗口文件是空的。
+            // 用 RandomAccessFile 一次写完再截断到实际长度，窗口更小。
+            try (java.io.RandomAccessFile raf =
+                         new java.io.RandomAccessFile(f, "rw")) {
+                raf.seek(0);
+                raf.write(b);
+                raf.setLength(b.length);
+                try { raf.getFD().sync(); } catch (Throwable ignored) {}
             }
             // 权限放开，确保 system_server 能读（不同 ROM 的 umask 不一样）
             try { f.setReadable(true, false); } catch (Throwable ignored) {}
         } catch (Throwable t) {
             Log.w(TAG, "writeSharedState failed: " + t.getMessage());
+            // 兜底：RandomAccessFile 不可用时退回原来的直接写
+            try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                fos.write(("overlay=" + (overlayOn ? "1" : "0")
+                        + "\napp=" + (appOn ? "1" : "0") + "\n")
+                        .getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable t2) {
+                Log.w(TAG, "writeSharedState fallback also failed: " + t2.getMessage());
+            }
         }
     }
 

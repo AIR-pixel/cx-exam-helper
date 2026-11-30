@@ -1323,15 +1323,56 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
 
 // ─────────────────────────── HTTP ───────────────────────────
 
+/**
+ * 读请求体。
+ *
+ * review 2026-11-30 修掉三个坑（S13）：
+ *
+ * 1. 上限 4e6 太小。
+ *    1080×2400 的整屏 PNG 原始约 2~3MB，base64 后 ×1.33 = 3~4MB，
+ *    正好卡在边界上。实测手机发 4245KB 被拒 → 连接被 destroy →
+ *    手机端收到 EOFException / SocketTimeoutException，
+ *    用户看到「PC 连接失败」，而 PC 其实好好的。
+ *    改成 24MB，足够 4K 屏截图。
+ *
+ * 2. 逐 chunk `body += c` 会切坏 UTF-8。
+ *    Buffer 按 64KB 切片，中文字符跨边界时 toString('utf8') 会产生 �，
+ *    题干被污染 → 归一化哈希变 → 缓存全部 miss。
+ *    改成收集 Buffer 数组，最后一次性拼接。
+ *
+ * 3. 超限时 `req.destroy()` 不给 JSON 错误。
+ *    手机端只能拿到 socket 异常，看不出是「图太大」。
+ *    改成带 statusCode 的错误，让上层回 413 JSON。
+ */
+const MAX_BODY_BYTES = 24 * 1024 * 1024;
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
     req.on('data', (c) => {
-      body += c;
-      if (body.length > 4e6) { reject(new Error('body too large')); req.destroy(); }
+      if (aborted) return;
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        aborted = true;
+        const err = new Error(`body too large (> ${Math.round(MAX_BODY_BYTES / 1048576)}MB)`);
+        err.statusCode = 413;
+        reject(err);
+        // 不立刻 destroy：让上层先把 413 JSON 写出去，再断开
+        return;
+      }
+      chunks.push(c);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => {
+      if (aborted) return;
+      // 一次性拼接再解码 —— 逐 chunk toString 会切坏跨边界的多字节字符
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
     req.on('error', reject);
+    req.on('aborted', () => {
+      if (!aborted) reject(new Error('request aborted'));
+    });
   });
 }
 
@@ -1819,8 +1860,16 @@ const server = http.createServer(async (req, res) => {
 
     json(res, { error: 'not found' }, 404);
   } catch (e) {
-    console.error('[http] ' + e.message);
-    json(res, { error: e.message }, 500);
+    // 用错误自带的 statusCode（readBody 的 413 走这条），
+    // 并且响应头已经发出时不要再写 —— 否则 writeHead 会抛
+    // ERR_HTTP_HEADERS_SENT，把整个进程带下去（review S17 同类）。
+    const code = e && e.statusCode ? e.statusCode : 500;
+    console.error(`[http] ${code} ${e && e.message ? e.message : e}`);
+    if (!res.headersSent) {
+      try { json(res, { error: (e && e.message) || 'internal error' }, code); } catch { /* ignore */ }
+    } else {
+      try { res.end(); } catch { /* ignore */ }
+    }
   }
 });
 

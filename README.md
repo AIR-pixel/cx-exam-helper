@@ -415,6 +415,9 @@ adb logcat -d | grep VolKey
 | 浮层贴出桌面天气/聊天列表 | 视觉把非题目页当题目（已修，2026-11-26） | 确认服务端是新版；`parseVisionFull` 有 `notQuestion` 闸门 |
 | WiFi 重启后没自动连 | zygote 重启不恢复 WiFi | `adb shell su -c "svc wifi enable"` |
 | `node vision-only.mjs` 报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` | 少了 loader | 必须 `node --import ./dsh-resolve-register.mjs`，且 `cd server` |
+| 无障碍设置写了但 `settings get` 返回 null | 服务类名写错。正确值是 `com.air.mpprobe/com.air.mpprobe.ReaderService`（`.ReaderService` 是相对包名展开，**不是** `com.air.answer.ReaderService`）。写错时 HyperOS 静默清空整个列表，看起来像权限被拒 | 用正确类名重写；`adb shell dumpsys package com.air.mpprobe \| grep ReaderService` 确认 |
+| 重装 APK 后音量键全废，logcat 里一条 VolKey 都没有 | LSPosed 的 `modules.apk_path` 记的是旧路径，重装后失效。LSPosed 日志写 `/data/adb/lspd/log/modules_*.log`，**不走 logcat** | 拉 `modules_config.db` → 改 `apk_path` 为新的 `codePath` + `/base.apk` → 推回 → `kill -9` system_server |
+| 手机显示「PC 连接失败: EOFException」 | 图太大被服务端拒（老版 4MB 上限）。整屏 PNG base64 后 4MB+ | 新版已把上限提到 24MB 且手机端缩成 JPEG（4245KB → 496KB）。确认两端都是新版 |
 | 答案字母和选项文字对不上（选 B 显示的是 C 的内容） | 选项字母曾按数组下标重建，a11y 漏掉「A.」前缀就整题错位（已修，2026-11-30） | 确认服务端是新版；`buildMessages`/`renderAnswer` 都用 `option.key` |
 | 答完一题浮层显示「答案保存成功」 | `looksLikeQuestion` 第一行 `options.length >= 2` 短路了反馈语判据（已修，2026-11-30） | `isUiFeedback` 必须在选项数判断之前 |
 | 一屏 3 题只答出 2 题 | 填空/简答被「必须 ≥2 选项」判成非题目（已修，2026-11-30） | `parseVisionFull` 对 `type=blank/short` 只要求题干非空 |
