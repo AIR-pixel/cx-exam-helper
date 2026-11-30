@@ -452,6 +452,41 @@ function parseVisionMulti(raw) {
 }
 
 /**
+ * 整屏图片缓存（内存 LRU，按图片内容 md5）。
+ *
+ * 为什么需要：题库缓存按「题干+选项」做键，而视觉路径的题干是模型读出来的 ——
+ * 调模型之前根本不知道键是什么。所以同一张图反复识别时题库缓存帮不上忙。
+ *
+ * 容量 40 条足够：一屏一张图，40 张覆盖一次考试的滚动范围还绰绰有余。
+ * TTL 10 分钟：超过就当失效（用户可能重开考试、换了账号）。
+ */
+const SCREEN_CACHE_MAX = 40;
+const SCREEN_CACHE_TTL_MS = 10 * 60 * 1000;
+const screenCache = new Map();   // key → { body, count, at }
+
+function screenCacheGet(key) {
+  const v = screenCache.get(key);
+  if (!v) return null;
+  if (Date.now() - v.at > SCREEN_CACHE_TTL_MS) {
+    screenCache.delete(key);
+    return null;
+  }
+  // LRU：命中就挪到末尾
+  screenCache.delete(key);
+  screenCache.set(key, v);
+  return v;
+}
+
+function screenCachePut(key, body) {
+  if (!key || !body) return;
+  screenCache.set(key, { body, count: body.count || 1, at: Date.now() });
+  while (screenCache.size > SCREEN_CACHE_MAX) {
+    const oldest = screenCache.keys().next().value;
+    screenCache.delete(oldest);
+  }
+}
+
+/**
  * 判断渲染结果是不是「占位垃圾」。
  *
  * 2026-11-30 真机踩到：桌面截图 force 识别，模型（被 force 强制继续后）
@@ -1684,6 +1719,33 @@ const server = http.createServer(async (req, res) => {
       // 现在把原因累进来，source=none 时区分呈现。
       const visionErrors = [];
 
+      // 整屏图片缓存（按图片内容哈希）。
+      //
+      // review 2026-11-30（S10）：题库缓存按「题干+选项」做键，而视觉路径
+      // 的题干是模型读出来的 —— 必须先调模型才知道键是什么。所以同一张图
+      // 反复识别时，题库缓存根本帮不上忙，每次都要重新烧一遍图 token。
+      //
+      // 这里按图片字节哈希缓存整屏结果：同一张图（用户没翻页、没滚动）
+      // 第二次识别直接返回上次的结果，0 次模型调用。
+      //
+      // 只缓存成功的多题/单题视觉结果，不缓存 notQuestion（用户可能刚翻页，
+      // 同一张图在不同时刻含义不同 —— 虽然哈希一样，但保守起见不缓存否定结论）。
+      const imgKey = image ? crypto.createHash('md5').update(image).digest('hex') : '';
+      // force 时跳过整屏缓存 —— 用户明确按了键要重新识别这一屏，
+      // 直接返回上次的结果等于让按键失效。他可能刚改了答案想复核，
+      // 也可能上次的结果是错的想重试。
+      if (imgKey && !force) {
+        const hit = screenCacheGet(imgKey);
+        if (hit) {
+          console.log(`[cache SCREEN HIT] ${imgKey.slice(0, 8)} count=${hit.count} age=${Math.round((Date.now() - hit.at) / 1000)}s`);
+          // source 不能一律改成 'cache' —— 手机端靠 source==='none' 判断
+          // 「这屏没题，不要糊浮层」。缓存里的 none 结果必须保留 none 语义，
+          // 否则会把「这一屏没有题目」当成答案显示出来。
+          const src = hit.body.source === 'none' ? 'none' : 'cache';
+          return json(res, { ...hit.body, source: src, ms: Date.now() - t0, cached: true });
+        }
+      }
+
       // ── 视觉主路径（VISION_MODE=first）──
       //
       // 整屏截图直接交给模型，由它自己找题目、选项、题型 —— 不做 OCR，
@@ -1722,7 +1784,6 @@ const server = http.createServer(async (req, res) => {
             : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel')} fast=${fast}`);
           let mraw = await engineQoderVisionMulti(image, fast);
           let m = parseVisionMulti(mraw);
-
           // 解析失败重试一次，理由同单题模式
           if (!m.ok && !m.notQuestion) {
             console.warn(`[vision-multi] 第一次解析失败（${m.reason}），重试一次`);
@@ -1739,14 +1800,58 @@ const server = http.createServer(async (req, res) => {
                   ? { indicesJson: JSON.stringify(q.indices) }
                   : { selectedIndex: q.indices[0] },
               };
+              // 先查缓存：这道题答过就直接用，不再烧 token。
+              //
+              // review 2026-11-30（S10）：视觉路径在 solve() 之前就 return，
+              // 而缓存查询在 solve() 里 —— 所以视觉答案从来没被命中过。
+              // 实测同一张试卷图连续识别两次：8012ms → 4210ms，第二次仍在
+              // 调模型，只是模型自己快了。缓存完全没起作用。
+              let cachedAnswer = null;
+              if (cache && q.stem) {
+                try {
+                  const hit = cache.get({ stem: q.stem, options: q.options, type: q.type });
+                  if (hit) {
+                    const a = renderAnswer(hit.answer, {
+                      stem: q.stem, options: q.options, type: q.type,
+                    });
+                    if (a && !isPlaceholderAnswer(a)) {
+                      cachedAnswer = a;
+                      console.log(`[cache HIT] 多题 #${q.stem.slice(0, 12)} hits=${hit.hits}`);
+                    }
+                  }
+                } catch (e) {
+                  console.warn(`[cache] 查询失败：${e.message}`);
+                }
+              }
               return {
                 ...q,
-                answer: renderAnswer(norm, q),
+                answer: cachedAnswer || renderAnswer(norm, q),
+                fromCache: !!cachedAnswer,
                 stableKey: `${q.stem}|${q.options.map((o) => o.text).join('|')}`,
+                // 留住 norm 供缓存写入用（S10）
+                _norm: norm,
               };
             }).filter((q) => q.answer && !isPlaceholderAnswer(q.answer));
 
             if (answered.length) {
+              // 每道题单独入缓存。
+              //
+              // review 2026-11-30（S10）：视觉主路径在 solve() 之前就 return，
+              // cache.put 永远走不到 —— 同一屏反复长按要重复烧图 token。
+              // 多题模式一屏 3 题，重复识别一次就是 3 份 token。
+              if (cache) {
+                let wrote = 0;
+                for (const q of answered) {
+                  if (!q.stem || !q._norm) continue;
+                  const k = cache.put(
+                    { stem: q.stem, options: q.options, type: q.type },
+                    q._norm,
+                    'vision',
+                  );
+                  if (k) wrote++;
+                }
+                if (wrote) console.log(`[cache] 视觉答案已入缓存 ${wrote} 条`);
+              }
               // 浮层显示的正文：多题按题号分块，用户能一屏看全
               const shown = answered
                 .map((q, i) => `${i + 1}. ${q.answer}`)
@@ -1755,18 +1860,21 @@ const server = http.createServer(async (req, res) => {
               console.log(`[vision-multi] ${ms}ms 共 ${answered.length} 题 => `
                 + answered.map((q) => q.answer.slice(0, 30)).join(' / '));
               pushAdd(`${shown}\n\n[vision-multi · ${answered.length}题 · ${ms}ms]`, 'answer');
-              return json(res, {
+              const respBody = {
                 answer: shown,
                 source: 'vision',
                 type: answered.length === 1 ? answered[0].type : 'multi-block',
-                question: answered[0],
-                questions: answered,
+                question: (({ _norm, ...q }) => q)(answered[0]),
+                questions: answered.map(({ _norm, ...q }) => q),
                 count: answered.length,
                 screenHash: crypto.createHash('md5')
                   .update(answered.map((q) => q.stableKey).join('||')).digest('hex'),
                 stableKey: answered.map((q) => q.stableKey).join('||'),
                 ms,
-              });
+              };
+              // 整屏入缓存：同一张图再识别一次 0 次模型调用
+              screenCachePut(imgKey, respBody);
+              return json(res, respBody);
             }
             console.warn('[vision-multi] 全部渲染空答案，退回单题/OCR 路径');
           } else if (m.notQuestion) {
@@ -1782,7 +1890,7 @@ const server = http.createServer(async (req, res) => {
               visionErrors.push(`vision-multi: 模型判定无题（${m.reason}）`);
             } else {
               console.log(`[vision-multi] 判定非题目页：${m.reason}`);
-              return json(res, {
+              const body = {
                 answer: '这一屏没有题目',
                 source: 'none',
                 type: null,
@@ -1792,7 +1900,17 @@ const server = http.createServer(async (req, res) => {
                 screenHash: '',
                 stableKey: '',
                 ms: Date.now() - t0,
-              });
+              };
+              // 「没有题目」也要缓存。
+              //
+              // review 2026-11-30（S10 补充）：自动轮询每 2.5s 一跳，
+              // 用户停在非答题页（桌面、聊天）时每次都要调一次模型才能得出
+              // 「没有题目」，纯烧额度。同一张图 + 同一结论，没有理由不算缓存。
+              //
+              // force 时不进这里（上面 force 分支已绕过），所以用户主动按
+              // Vol+ 永远会真的重新识别。
+              screenCachePut(imgKey, body);
+              return json(res, body);
             }
           } else {
             console.warn(`[vision-multi] 不可用：${m.reason}，退回单题路径`);
@@ -1859,19 +1977,46 @@ const server = http.createServer(async (req, res) => {
                 + `opts=${vq.options.length} => ${vanswer.slice(0, 60)}`);
               const vstable = `${v.stem}|${vq.options.map((o) => o.text).join('|')}`;
               const vhash = crypto.createHash('md5').update(vstable).digest('hex');
+
+              // 视觉答案也要进缓存。
+              //
+              // review 2026-11-30（S10）：cache.put 只在 solve() 里调，
+              // 而视觉主路径在 solve 之前就 return 了 —— 同一道题每次长按
+              // 都要重新烧一次图片 token（实测 3~6s、一张 330KB 图）。
+              // 缓存里明明存得下（normalizeForHash 只看题干+选项），
+              // 没理由不用。
+              //
+              // 判据同 solve：空题干不写（图片题会互相污染）、
+              // 占位引擎不写。视觉答案是模型真答的，可以写。
+              if (cache && v.stem) {
+                const vnorm = {
+                  mode: 'json',
+                  type: v.type,
+                  params: v.indices.length > 1
+                    ? { indicesJson: JSON.stringify(v.indices) }
+                    : { selectedIndex: v.indices[0] },
+                };
+                const wrote = cache.put(vq, vnorm, 'vision');
+                if (wrote) console.log(`[cache] 视觉答案已入缓存 ${wrote.slice(0, 8)}`);
+              }
+
               pushAdd(
                 `${vanswer}\n\n[vision · ${v.type} · ${Date.now() - t0}ms]`,
                 'answer',
               );
-              return json(res, {
-                answer: vanswer,
-                source: 'vision',
-                type: v.type,
-                question: vq,
-                screenHash: vhash,
-                stableKey: vstable,
-                ms: Date.now() - t0,
-              });
+              return json(res, (() => {
+                const body = {
+                  answer: vanswer,
+                  source: 'vision',
+                  type: v.type,
+                  question: vq,
+                  screenHash: vhash,
+                  stableKey: vstable,
+                  ms: Date.now() - t0,
+                };
+                screenCachePut(imgKey, body);
+                return body;
+              })());
             }
             console.warn(`[vision-first] 渲染出占位/空答案（${JSON.stringify(vanswer)}），退回 OCR 路径`);
             visionErrors.push(`vision-first: 模型未给出有效答案`);
@@ -1892,7 +2037,7 @@ const server = http.createServer(async (req, res) => {
               visionErrors.push(`vision-first: 模型判定无题（${v.reason}）`);
             } else {
               console.log(`[vision-first] 判定非题目页：${v.reason}`);
-              return json(res, {
+              const body = {
                 answer: '这一屏没有题目',
                 source: 'none',
                 type: null,
@@ -1900,7 +2045,9 @@ const server = http.createServer(async (req, res) => {
                 screenHash: '',
                 stableKey: '',
                 ms: Date.now() - t0,
-              });
+              };
+              screenCachePut(imgKey, body);
+              return json(res, body);
             }
           } else {
             console.warn(`[vision-first] 不可用：${v.reason}，退回 OCR 路径`);

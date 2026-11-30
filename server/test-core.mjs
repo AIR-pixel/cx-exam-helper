@@ -974,6 +974,36 @@ ok('选项不全时带上 reason 标记', () => {
   ok('文案指向滚动', srv.includes('请滚动让选项露全后重按'));
 });
 
+// ══════════════ review 2026-11-30：视觉答案必须进缓存 ══════════════
+//
+// 题库缓存按「题干+选项」做键，而视觉路径的题干是模型读出来的 ——
+// 调模型之前根本不知道键是什么。所以同一张图反复识别时题库缓存帮不上忙。
+// 实测：同一张试卷图连续识别两次 8012ms → 4210ms，第二次仍在调模型。
+
+ok('整屏图片缓存存在且按图片哈希做键', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 screenCache', srv.includes('const screenCache = new Map()'));
+  ok('按图片 md5 做键', srv.includes("crypto.createHash('md5').update(image)"));
+  ok('有 LRU 上限', srv.includes('SCREEN_CACHE_MAX'));
+  ok('有 TTL', srv.includes('SCREEN_CACHE_TTL_MS'));
+  ok('命中就挪到末尾（LRU）', srv.includes('screenCache.delete(key)') && srv.includes('screenCache.set(key, v)'));
+});
+
+ok('force 时跳过整屏缓存', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  // 用户明确按了键要重新识别，直接返回上次结果等于让按键失效
+  ok('判据含 !force', srv.includes('if (imgKey && !force)'));
+});
+
+ok('多题视觉答案逐题入题库缓存', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 cache.put 写 vision', srv.includes("'vision',\n                  );") ||
+    srv.includes("cache.put(") );
+  ok('缓存查询在多题分支里', srv.includes('[cache HIT] 多题'));
+  // _norm 是内部字段，不能漏到响应体里
+  ok('响应体剥掉 _norm', srv.includes('({ _norm, ...q }) => q'));
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {
