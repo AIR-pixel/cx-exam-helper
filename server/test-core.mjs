@@ -872,6 +872,59 @@ ok('自动轮询仍要判（不能把闸门全拆了）', () => {
   ok('自动轮询仍用 isUiFeedback', src.includes('isUiFeedbackText(stem)'));
 });
 
+// ══════════════ review 2026-11-30：选项字母不能按位置重建 ══════════════
+//
+// parseStructured 保留了真实 key，但 buildMessages / renderAnswer 按数组下标
+// 重新编号。WebView 漏掉「A.」前缀时 options=[B正文,C正文,D正文]，
+// 按位置编号成 A/B/C，模型答 B（实际是 C），整题错位。
+
+ok('选项字母用 key 不用下标', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('prompt 构建用 o.key', srv.includes('${o.key || String.fromCharCode(65 + i)}'));
+  ok('渲染用 opts[i].key', srv.includes('(opts[i] && opts[i].key)'));
+  // 不该再有无条件按下标编号的写法
+  const bad = /`\$\{String\.fromCharCode\(65 \+ i\)\}\. \$\{o\.text\}`/;
+  ok('没有无条件下标编号', !bad.test(srv));
+});
+
+ok('选项 key 缺失时才退回下标', () => {
+  // 纯文本路径兜底没有 key，这时候按下标编号是对的
+  const opts = [{ text: '甲' }, { text: '乙' }];
+  const got = opts.map((o, i) => `${o.key || String.fromCharCode(65 + i)}. ${o.text}`);
+  ok('无 key 时编号 A/B', got[0] === 'A. 甲' && got[1] === 'B. 乙');
+  // 有 key 时必须用 key
+  const withKey = [{ key: 'B', text: '乙' }, { key: 'C', text: '丙' }];
+  const got2 = withKey.map((o, i) => `${o.key || String.fromCharCode(65 + i)}. ${o.text}`);
+  ok('有 key 时保留原字母', got2[0] === 'B. 乙' && got2[1] === 'C. 丙');
+});
+
+// ══════════════ review 2026-11-30：反馈语判据不能是死代码 ══════════════
+//
+// looksLikeQuestion 第一行曾是 `if (options.length >= 2) return true`，
+// 把 stemLooksLikeQuestion 里的 isUiFeedback 判据变成永远走不到。
+// 答完一题弹「答案保存成功」+ 上一题选项块还在 → 被判成题目 → 模型照答。
+
+ok('反馈语 + 有选项 → 仍不是题目', () => {
+  // 这是本次 review 的核心：以前这里会返回 true
+  const r = core.looksLikeQuestion({
+    stem: '(2分) 答案保存成功',
+    options: [{ key: 'A', text: '重视战争' }, { key: 'B', text: '慎重开战' }],
+  });
+  ok('「(2分) 答案保存成功」+ 4 选项 → 不是题目', r === false, '反馈语判据必须在选项数之前');
+});
+
+ok('真题 + 有选项 → 仍是题目', () => {
+  const real = [
+    { stem: '孙子在《形篇》中说…这里的"先胜"的意思是指（ ）',
+      options: [{ key: 'A', text: '重视战争' }, { key: 'B', text: '慎重开战' }] },
+    { stem: '火灾事故后应保存哪些证据？（ ）',
+      options: [{ key: 'A', text: '现场照片' }, { key: 'B', text: '监控录像' }] },
+  ];
+  for (const q of real) {
+    ok(`「${q.stem.slice(0, 20)}」仍是题目`, core.looksLikeQuestion(q) === true);
+  }
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

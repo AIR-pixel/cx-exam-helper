@@ -468,6 +468,20 @@ export function looksLikeQuestion(q, opts = {}) {
   const stem = String(q.stem || '').trim();
   const options = Array.isArray(q.options) ? q.options : [];
 
+  // 操作反馈语必须在「有选项就放行」之前挡掉。
+  //
+  // 2026-11-30 review 发现：这两条原本放在 stemLooksLikeQuestion 里，
+  // 而这里第一行就是 `if (options.length >= 2) return true` —— 等于把
+  // 反馈语判据变成了死代码。
+  //
+  // 实际场景：滚动式考试页答完一题弹「答案保存成功」，而上一题的选项块
+  // 还留在 a11y 树里 → stem="答案保存成功" + options=4 → 直接判成题目 →
+  // 模型把它当简答题答回来 → 浮层显示「答案保存成功」。
+  // 这正是 2026-11-30 修过的那个 bug，从另一个入口又回来了。
+  //
+  // 判据：剥掉分值/题型/题号标记后，剩下的主体如果整句是反馈语 → 不是题目。
+  if (isUiFeedback(stem)) return false;
+
   if (options.length >= 2) return true;
   if (q.typeLabel) return true;
   if (!stem) return false;

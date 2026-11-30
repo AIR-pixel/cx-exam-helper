@@ -132,7 +132,7 @@ function buildMessages(q) {
   }[q.type] || '只输出 JSON。';
 
   const optText = (q.options || [])
-    .map((o, i) => `${String.fromCharCode(65 + i)}. ${o.text}`)
+    .map((o, i) => `${o.key || String.fromCharCode(65 + i)}. ${o.text}`)
     .join('\n');
 
   // 题型兜底：让模型在「按题目本身看更像多选」时能自己纠正。
@@ -228,7 +228,7 @@ async function engineQoderVision(q, image) {
   }[q.type] || '只输出 JSON。';
 
   const optText = (q.options || [])
-    .map((o, i) => `${String.fromCharCode(65 + i)}. ${o.text}`)
+    .map((o, i) => `${o.key || String.fromCharCode(65 + i)}. ${o.text}`)
     .join('\n');
 
   const ask = [
@@ -509,6 +509,10 @@ function parseVisionFull(raw) {
   const QUESTION_VERB = /(下列|以下|如下|哪一?个|哪些|哪项|什么|怎样|如何|是否|属于|正确|错误|符合|不属于|包括|指的是|正确的是|错误的是|请选择|单选|多选|判断|填空|选择|认为|应当|可以|必须|不得|有权|负责|违反|构成|适用|原则|规定)/;
   const HAS_BLANK = /_{2,}|（\s*）|\(\s*\)|＿+/;
 
+  // 题型先解析 —— 「像不像题目」的判据要按题型区别对待。
+  const t = String(j.type || '').toLowerCase();
+  const type = ['single', 'multi', 'judge', 'blank', 'short'].includes(t) ? t : null;
+
   // 判断题是陈述句，天生不含疑问词。
   //
   // 「现代国防已成为综合国力的对抗。」—— 没有问号、没有「下列/是否」、
@@ -524,20 +528,37 @@ function parseVisionFull(raw) {
     && options.length === 2
     && indices.length === 1;
 
+  // 填空/简答同样是陈述句（「简述人民战争思想的基本内容。」）。
+  // 模型明确标了 type 就直接认，不用疑问词判据卡它。
+  const isWrittenShape = type === 'blank' || type === 'short';
+
   const looksLikeQuestion = QUESTION_MARK.test(stem)
     || QUESTION_VERB.test(stem)
     || HAS_BLANK.test(stem)
-    || isJudgeShape;
+    || isJudgeShape
+    || isWrittenShape;
   if (!looksLikeQuestion) {
     return { ok: false, notQuestion: true, reason: `不像题目页（题干：${stem.slice(0, 30)}）` };
+  }
+
+  // 填空/简答没有选项，也没有「下标」这个概念。
+  //
+  // 2026-11-30 review 发现：原来的校验是「必须 ≥2 个选项 + 必须给下标」，
+  // 而 prompt 又明确让模型对填空/简答输出空 options、空 indices ——
+  // 自己的 prompt 和自己的校验器互相矛盾，结果是：
+  //   · 一屏 3 题里有 1 道填空 → 只答出 2 道，浮层写「共 2 题」，用户以为答全了
+  //   · 整屏都是填空 → 直接返回「这一屏没有题目」
+  //
+  // 填空/简答的判据只有一条：题干非空。答案在 answers/text 里，
+  // 由下游 renderAnswer 处理，不走选项渲染。
+  if (isWrittenShape) {
+    if (!stem) return { ok: false, reason: '视觉没读出题干' };
+    return { ok: true, type, stem, options: [], indices: [] };
   }
 
   if (options.length < 2) return { ok: false, reason: `视觉只读到 ${options.length} 个选项` };
   if (!indices.length) return { ok: false, reason: '视觉没给出答案下标' };
 
-  // 题型：优先用模型自己判的，只接受已知值
-  const t = String(j.type || '').toLowerCase();
-  const type = ['single', 'multi', 'judge', 'blank', 'short'].includes(t) ? t : null;
   // 模型判单选却给了多个下标 → 以 indices 为准改判多选（同 parseAnswerText 的规则）
   const finalType = type === 'multi' || indices.length > 1
     ? 'multi'
@@ -703,7 +724,11 @@ function renderAnswer(ans, q) {
       console.error(`[render] indices ${JSON.stringify(valid)} 超出已解析选项 ${optsLen} 个，仍按字母输出`);
     }
     return valid.map((i) => {
-      const L = String.fromCharCode(65 + i);
+      // 用选项自带的 key，不用下标推字母 —— 和 prompt 构建保持一致。
+      // prompt 里选项标的是 key（见 buildMessages），模型回的下标指向那个
+      // 呈现顺序，所以这里必须按同一顺序取 key，否则「模型说 B」会渲染成
+      // 「A 某选项」这种错位。
+      const L = (opts[i] && opts[i].key) || String.fromCharCode(65 + i);
       const t = opts[i] ? ` ${opts[i].text}` : '';
       return L + t;
     }).join(' ; ') || '';
@@ -722,7 +747,7 @@ function renderAnswer(ans, q) {
       console.error(`[render] selectedIndex=${p.selectedIndex} 非法，丢弃`);
       return '';
     }
-    const L = String.fromCharCode(65 + i);
+    const L = (opts[i] && opts[i].key) || String.fromCharCode(65 + i);
     const t = opts[i] ? ` ${opts[i].text}` : '';
     if (opts.length && i >= opts.length) {
       console.error(`[render] selectedIndex=${i} 超出已解析选项 ${opts.length} 个，只输出字母 ${L}`);

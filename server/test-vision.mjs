@@ -660,6 +660,44 @@ t('多题：单题/判断题混排全部保留', () => {
   assert.equal(r.questions[1].type, 'judge');
 });
 
+t('填空/简答不能被「选项不足」误杀', () => {
+  // review 2026-11-30：prompt 让模型对填空/简答输出空 options + 空 indices，
+  // 但校验器要求 ≥2 选项 + 必须给下标 —— 自己和自己矛盾。
+  // 结果：一屏 3 题里 1 道填空只答出 2 道，浮层写「共 2 题」，用户以为答全了。
+  const blank = { type: 'blank', stem: '毛泽东指出，____ 是战争的决定因素。',
+                  options: [], indices: [] };
+  const r1 = parseVisionFull(JSON.stringify(blank));
+  assert.equal(r1.ok, true, '填空题必须通过');
+  assert.equal(r1.type, 'blank');
+  assert.equal(r1.options.length, 0);
+
+  const short = { type: 'short', stem: '简述人民战争思想的基本内容。',
+                  options: [], indices: [] };
+  const r2 = parseVisionFull(JSON.stringify(short));
+  assert.equal(r2.ok, true, '简答题必须通过');
+  assert.equal(r2.type, 'short');
+
+  // 没题干仍然要拦
+  const noStem = { type: 'blank', stem: '', options: [], indices: [] };
+  assert.equal(parseVisionFull(JSON.stringify(noStem)).ok, false, '空题干要拦');
+});
+
+t('多题：单选+判断+填空混排全部保留', () => {
+  const r = parseVisionMulti(JSON.stringify({
+    questions: [
+      { type: 'single', stem: '这里的先胜的意思是指（ ）',
+        options: ['重视战争', '慎重开战', '战前备战', '首战必胜'], indices: [2] },
+      { type: 'judge', stem: '现代国防已成为综合国力的对抗。',
+        options: ['正确', '错误'], indices: [0] },
+      { type: 'blank', stem: '毛泽东指出，____ 是战争的决定因素。',
+        options: [], indices: [] },
+    ],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.questions.length, 3, '三道题都要保留（含填空）');
+  assert.deepEqual(r.questions.map((q) => q.type), ['single', 'judge', 'blank']);
+});
+
 console.log('\n' + '='.repeat(56));
 if (fail === 0) console.log(`PASS  ${pass} 项通过，全部`);
 else console.log(`FAIL  ${pass} 通过 / ${fail} 失败`);
