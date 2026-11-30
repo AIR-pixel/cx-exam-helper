@@ -36,7 +36,7 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { parseScreen, parseStructured, parseAnswerText, countBlanks, detectType,
-         isOcrUiNoise, stripLeadingUiCrumb } from './answer-core.mjs';
+         isOcrUiNoise, stripLeadingUiCrumb, isUiFeedback as isUiFeedbackText, stripMarkers as stripMarkersText } from './answer-core.mjs';
 import { AnswerCache } from './answer-cache.mjs';
 import { qoderAvailable, qoderChat, qoderModels } from './engine-qoder.mjs';
 
@@ -983,13 +983,40 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
         return m ? { key: m[1], text: m[2].trim() }
                  : { key: String.fromCharCode(65 + i), text: str };
       });
+      const forceStem = structStem || (ocr.length >= 4 ? ocr : raw);
+
+      // force 不是「什么都答」。
+      //
+      // 客观题一定有选项；没有选项时，这段文字必须自己像题目（疑问词/空位/
+      // 法规动词），否则它就是页面提示语。
+      //
+      // 2026-11-30 踩到：滚动式考试页答完一题弹「答案保存成功」，
+      // a11y 读到「(2分) 答案保存成功」，force 闸门全放行 →
+      // 模型把它当简答题答回来 → 浮层显示「答案保存成功」。
+      // 用户看到的就是「点识别只显示这个，没了」。
+      const hasOpts = opts.length >= 2;
+      const feedback = isUiFeedbackText(forceStem);
+      const stemIsQ = /[?？]/.test(forceStem)
+        || /(下列|以下|如下|哪一?个|哪些|哪项|什么|怎样|如何|是否|属于|正确|错误|符合|不属于|包括|指的是|请选择|单选|多选|判断|填空|选择|认为|应当|可以|必须|不得|有权|负责|违反|构成|适用|原则|规定)/.test(forceStem)
+        || /_{2,}|（\s*）|\(\s*\)/.test(forceStem);
+      if (!hasOpts && (feedback || !stemIsQ)) {
+        console.log(`[none] force 但既没选项也不像题目（${feedback ? '操作提示' : '无题目特征'}）：`
+          + `"${forceStem.slice(0, 40)}"`);
+        return {
+          answer: feedback ? '这一屏只有操作提示，没有题目' : '这一屏没有题目',
+          source: 'none',
+          question: null,
+          structured,
+        };
+      }
+
       structured = {
         ...structured,
         ok: true,
         examPage: true,
         forced: true,
         primary: {
-          stem: structStem || (ocr.length >= 4 ? ocr : raw),
+          stem: forceStem,
           options: opts,
           type: 'unknown',
           typeLabel: preStructured?.typeLabel || '',
@@ -1030,27 +1057,60 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
 
   const q = structured.primary;
 
-  // force 兜底路径也要判「像不像题目」。
+  // ── 最终闸门：有选项就放行，没选项必须自己像题目 ──
   //
   // force 的设计是「用户明确要求读这一屏，跳过闸门」—— 因为陌生 App
-  // 没有 交卷/下一题 这些文案，闸门必然不过。但这不等于「什么都答」：
-  // 实测踩到在微信聊天列表/桌面按 Vol+，OCR 把列表项凑成题干+选项，
-  // 模型硬答出一个 JSON（{"应用":"微信","当前页面":"通讯录"}）。
+  // 没有 交卷/下一题 这些文案，闸门必然不过。但这不等于「什么都答」。
   //
-  // 判据比视觉那边宽 —— force 是用户主动要求的，宁可多答一点，
-  // 只挡住明显不是题目的（没有任何疑问词/题型动词 + 选项也不像）。
-  if (structured.forced) {
+  // 2026-11-30 连环踩到三个：
+  //   · 滚动式页 a11y 只给「(2分)」→ 模型回「题目内容缺失，无法作答」
+  //   · 答完一题弹「答案保存成功」→ 模型把它当简答题答回来
+  //   · 用户看到的现象：「有的题说没题目，有的直接返回答案保存成功」
+  //
+  // 分界线其实是「a11y 里有没有选项」，而不是文本有多长。客观题一定有选项：
+  //   · 有 ≥2 选项        → 放行（选择题结构完整，让模型答）
+  //   · 没选项但像题目    → 放行（填空/简答，靠疑问词/空位/法规动词认）
+  //   · 没选项也不像题目  → 拦住，别烧额度
+  //
+  // 以前用「汉字数 ≥6」代替这个判断，错在提示语汉字也不少
+  // （「(2分) 答案保存成功」7 个字），而真正的填空题干可能更短。
+  {
     const stem = String(q.stem || '');
-    const looksQ = /[?？]/.test(stem)
-      || /(下列|以下|如下|哪一?个|哪些|哪项|什么|怎样|如何|是否|属于|正确|错误|符合|不属于|包括|指的是|请选择|单选|多选|判断|填空|选择)/.test(stem);
-    if (!looksQ) {
-      console.log(`[none] force 但题干不像题目："${stem.slice(0, 40)}"`);
-      return {
-        answer: '这一屏没有题目',
-        source: 'none',
-        question: null,
-        structured,
-      };
+    const hasOpts = (q.options || []).length >= 2;
+    if (!hasOpts) {
+      if (isUiFeedbackText(stem)) {
+        console.log(`[none] 只有操作提示，没有题目："${stem.slice(0, 40)}"`);
+        return {
+          answer: '这一屏只有操作提示，没有题目',
+          source: 'none',
+          question: null,
+          structured,
+        };
+      }
+      // 剥掉分值/题型/题号标记后什么都不剩 → 这屏只有标记，没有题目。
+      // 「单选题(2分)」剥完是空串，但它含「选择」能命中下面的疑问词判据，
+      // 所以必须先用这条挡掉。2026-11-30 实测漏过。
+      if (!stripMarkersText(stem)) {
+        console.log(`[none] 只有题型/分值标记，没有题目："${stem.slice(0, 40)}"`);
+        return {
+          answer: '这一屏没有题目',
+          source: 'none',
+          question: null,
+          structured,
+        };
+      }
+      const looksQ = /[?？]/.test(stem)
+        || /(下列|以下|如下|哪一?个|哪些|哪项|什么|怎样|如何|是否|属于|正确|错误|符合|不属于|包括|指的是|请选择|单选|多选|判断|填空|选择|认为|应当|可以|必须|不得|有权|负责|违反|构成|适用|原则|规定)/.test(stem)
+        || /_{2,}|（\s*）|\(\s*\)/.test(stem);
+      if (!looksQ) {
+        console.log(`[none] 没选项也不像题目："${stem.slice(0, 40)}"`);
+        return {
+          answer: '这一屏没有题目',
+          source: 'none',
+          question: null,
+          structured,
+        };
+      }
     }
   }
 
@@ -1065,22 +1125,8 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
   // 「题目内容缺失，无法作答」。用户看到的就是「格式错误」。
   // 白烧 6 次额度，一次有效信息都没有。
   //
-  // 判据：去掉标点空白后不足 6 个字符的 stem 不可能是一道题。
-  // 取 6 而不是更大：实测有「缓存命中测试题」这种 7 字的短题干，
-  // 阈值定 8 会误伤。而滚动式页面抽出来的标记（「单选题」「(2分)」「上一题」）
-  // 都在 5 字以内，6 足够区分。
-  // 此时唯一有用的动作是告诉用户「滚动让题目露出来」，或者由上层退回视觉
-  // （整屏截图里题目是有的）。绝不送模型。
-  const stemBare = String(q.stem || '').replace(/[\s\p{P}]/gu, '');
-  if (stemBare.length < 6) {
-    console.log(`[none] 题干太短（${stemBare.length} 字）："${q.stem}"`);
-    return {
-      answer: '没读到题干，请滚动让题目露出来后再按',
-      source: 'none',
-      question: q,
-      structured,
-    };
-  }
+  // 现在这条已经被上面统一的闸门覆盖（没选项 + 不像题目 → none），
+  // 不再单独设「题干长度」判据 —— 长度是错的标准，选项才是对的。
 
   // 选项不全时不要问模型。
   //

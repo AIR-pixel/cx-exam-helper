@@ -9,6 +9,7 @@ import {
   parseScreen, parseStructured, normalizeForHash, extractJson, lettersToIndices, parseAnswerText,
   stripPrefix, looksLikeQuestion, rebuildTextWithGeometry, recoverOptionsByGeometry,
 } from './answer-core.mjs';
+import * as core from './answer-core.mjs';
 
 let pass = 0, fail = 0;
 const fails = [];
@@ -786,43 +787,52 @@ ok('answer-server：降级时浮层标明原因', () => {
   ok('主动占位仍标「占位」', src.includes('占位，非真实作答'));
 });
 
-// ══════════════ 题干太短：滚动式考试页 ══════════════
+// ══════════════ 判据：有选项放行，没选项必须像题目 ══════════════
 //
-// 2026-11-30 踩到：滚动式考试页的 a11y 树只暴露了「单选题(2分)」这种分值标记，
-// 题干和选项一个都没读到。stripPrefix 之后 stem 只剩 "(2分)"，连续 6 次请求
-// 都拿它去问模型，模型每次回「题目内容缺失，无法作答」。
-// 用户看到的是「格式错误」。
+// 2026-11-30 连环踩到三个：
+//   · 滚动式页 a11y 只给「(2分)」→ 模型回「题目内容缺失，无法作答」
+//   · 答完一题弹「答案保存成功」→ 模型把它当简答题答回来
+//   · 用户看到的现象：「有的题说没题目，有的直接返回答案保存成功」
 //
-// 判据：去掉标点空白后不足 8 个字符的 stem 不可能是一道题。
+// 根因是判据用了「汉字数/字符长度」，而提示语汉字也不少
+// （「(2分) 答案保存成功」7 个字）。正确的分界线是**有没有选项**。
 
-ok('题干太短："(2分)" 要拦住', () => {
+ok('判据：不再用长度当标准', () => {
   const src = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
-  ok('有 stemBare 计算', src.includes('stemBare'));
-  ok('阈值是 6', /stemBare\.length < 6/.test(src));
-  ok('标点空白要剥掉', /replace\(\/\[\\s\\p\{P\}\]\/gu/.test(src));
+  ok('stemBare 长度判据已移除', !src.includes('stemBare'), '长度不是对的标准');
+  ok('有 hasOpts 判断', src.includes('hasOpts'));
 });
 
-ok('题干太短：真实题干不能被拦', () => {
-  // 去掉标点空白后仍 ≥6 字的都是真题
-  const stems = [
-    '下列说法正确的是',              // 8
-    '缓存命中测试题',                // 7 —— 阈值定 8 会误伤这个
-    '校园内发生火灾事故直接责任人为学生的',
-    '党的二十届五中全会审议通过了哪一文件',
-    '该酒店可能违反的义务包括',
+ok('判据：操作提示语要被识别', () => {
+  // 这些都不是题目，但会出现在考试页上，且带分值标记
+  const feedback = [
+    '答案保存成功', '保存成功', '提交成功', '答案提交成功',
+    '加载中', '请稍候', '网络异常', '暂无数据',
   ];
-  for (const s of stems) {
-    const bare = s.replace(/[\s\p{P}]/gu, '');
-    ok(`「${s}」(${bare.length}字) 不该被拦`, bare.length >= 6, `实际 ${bare.length}`);
+  for (const s of feedback) {
+    ok(`「${s}」应判为提示语`, core.isUiFeedback(s), '漏判');
   }
 });
 
-ok('题干太短：短标记都要被拦', () => {
-  const marks = ['(2分)', '（2分）', '单选题', '上一题', '答题卡', '1/50', '交卷'];
-  for (const s of marks) {
-    const bare = s.replace(/[\s\p{P}]/gu, '');
-    ok(`「${s}」(${bare.length}字) 该被拦`, bare.length < 6, `实际 ${bare.length}`);
+ok('判据：真题不能误判成提示语', () => {
+  // 题干里出现「保存」很常见，不能因为含这个词就否掉
+  const real = [
+    '火灾事故后应保存哪些证据？（ ）',
+    '学校各单位（ ）为本单位消防安全责任人。',
+    '下列做法正确的是',
+  ];
+  for (const s of real) {
+    ok(`「${s}」不该判成提示语`, !core.isUiFeedback(s), '误判');
   }
+});
+
+ok('判据：剥掉标记后判断有无实质内容', () => {
+  // 「(2分) 答案保存成功」剥掉分值 → 「答案保存成功」（有内容）
+  // 「单选题(2分)」剥掉 → 空（只有标记）
+  ok('纯标记剥完为空', core.stripMarkers('单选题(2分)') === '');
+  ok('带提示语剥完有内容', core.stripMarkers('(2分) 答案保存成功') !== '');
+  ok('真题剥完有内容',
+    core.stripMarkers('校园内发生火灾事故，直接责任人为学生的，由（ ）处理') !== '');
 });
 
 // ══════════════ 报告 ══════════════

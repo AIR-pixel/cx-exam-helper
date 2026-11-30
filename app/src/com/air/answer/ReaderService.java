@@ -548,26 +548,40 @@ public class ReaderService extends AccessibilityService {
             fastNext = false;
             final String vision = visionNext;
             visionNext = null;
-            // 滚动式考试页的坑：a11y 只暴露了「单选题(2分)」这种分值标记，
-            // 题干和选项一个都没有。字符数过了 MIN_TEXT_LEN（6），于是被判成
-            // 「有文字」直接送模型 —— 模型收到的是 "(2分)"，只能回
-            // 「题目内容缺失，无法作答」。用户看到的就是「格式错误」。
-            // 2026-11-30 踩到，连续 6 次请求都这样。
+
+            // ── 判据：有没有抽到选项，而不是「有多少汉字」──
             //
-            // 所以要判「有没有实质内容」，不能只数字符：
-            // 去掉标点/空白/数字/字母后剩下的汉字，才是真正的题目文字。
+            // 原来用 countHan(text) >= 6 判「有实质内容就发文本」，这是错的。
+            // a11y 读到的文本混着页面提示语：
+            //   · "(2分) 答案保存成功"  → 汉字 7 个 → 判定有内容 → 发文本
+            //     → 模型只能把提示语当题目答回来，浮层显示「答案保存成功」
+            //   · "(2分)"               → 汉字 2 个 → 截图视觉 → 能看到真题
+            // 于是用户看到的现象是「有的题说没题目，有的直接返回答案保存成功」，
+            // 分界线莫名其妙。2026-11-30 踩到。
+            //
+            // 正确的判据是**客观题一定有选项**：
+            //   · 抽到 ≥2 个选项 → a11y 文本里确实有题目结构 → 发文本（快）
+            //   · 抽不到选项     → 要么是图片题，要么 a11y 只暴露了标记 → 截图
+            //
+            // 汉字数只能当辅助：用于排除「连选项都没抽到但文本很长」的噪音页。
+            String struct = readStructured();
+            int optCount = countOptions(struct);
             int han = countHan(text);
-            boolean substantial = han >= MIN_HAN_LEN;
+            boolean hasOptions = optCount >= 2;
+            // 判断题可能只有 2 个选项（正确/错误），也算有选项
+            boolean looksReal = hasOptions;
             Log.d(TAG, "FORCE scan: chars=" + text.length()
                     + " han=" + han
-                    + " substantial=" + substantial
+                    + " opts=" + optCount
+                    + " hasOptions=" + hasOptions
                     + " fast=" + fast
                     + " vision=" + vision
                     + " isExamPage=" + isExamPage(text)
                     + " looksLikeQ=" + looksLikeQuestion(text));
-            if (substantial) {
-                // 有实质文字：直接送。图片题也在这里分流（有选项无题干 → OCR）
-                if (isImageQuestion()) {
+
+            if (looksReal) {
+                // a11y 里有选项 → 文本路径够用
+                if (isImageQuestion(struct)) {
                     String imgUrl = firstImageUrl();
                     if (!imgUrl.isEmpty()) { handleWithImageUrl(text, imgUrl, true, fast, vision); return; }
                     handleWithOcr(text, true, fast, vision);
@@ -576,9 +590,11 @@ public class ReaderService extends AccessibilityService {
                 handleText(text, true, fast, vision);
                 return;
             }
-            // 没实质文字（纯图片页 / Canvas 自绘 / 只暴露了分值标记）：
-            // 截屏走视觉。滚动式页面的题目在像素里，a11y 拿不到。
-            Log.d(TAG, "FORCE scan: no substantial text (han=" + han + "), go OCR/vision");
+
+            // 抽不到选项 → 截图让视觉看整屏。滚动式页面/图片题/只暴露标记的页面
+            // 都在这一类。视觉比 a11y 文本可靠得多，这是主路径。
+            Log.d(TAG, "FORCE scan: no options (opts=" + optCount + ", han=" + han
+                    + "), go vision/OCR");
             handleWithOcr(text, true, fast, vision);
             return;
         }
@@ -658,6 +674,24 @@ public class ReaderService extends AccessibilityService {
         return isImageQuestion(readStructured());
     }
 
+    /**
+     * 数 structured JSON 里的选项个数。
+     *
+     * 用来判「a11y 文本里到底有没有题目结构」—— 客观题一定有选项，
+     * 没选项就说明这一屏要么是图片题、要么只暴露了「(2分)」这类标记。
+     * 比数汉字可靠：提示语（「答案保存成功」）汉字不少但没有选项。
+     */
+    private static int countOptions(String structured) {
+        if (structured == null || structured.isEmpty()) return 0;
+        try {
+            org.json.JSONObject j = new org.json.JSONObject(structured);
+            org.json.JSONArray arr = j.optJSONArray("options");
+            return arr == null ? 0 : arr.length();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
     /** 复用已抽好的 structured JSON 判断，省掉一次全树遍历 */
     private boolean isImageQuestion(String structured) {
         try {
@@ -711,17 +745,21 @@ public class ReaderService extends AccessibilityService {
     private static boolean looksLikeQuestion(String t) {
         if (t == null) return false;
         if (t.length() < 12) return false;
-        // 必须先有实质文字，否则「单选题(2分)」这种纯标记会被判成题目。
-        // 2026-11-30 踩到：滚动式考试页 a11y 只给分值标记，
-        // 这道闸门放行 → 服务端拿 "(2分)" 问模型 → 「题目内容缺失」
-        // → 用户看到「格式错误」。
-        if (countHan(t) < MIN_HAN_LEN) return false;
         // A. / A、 / A) / (A) 这类选项标记
         if (java.util.regex.Pattern.compile("(?m)^\\s*[\\(（]?[A-J][\\.、\\)）]\\s*\\S")
                 .matcher(t).find()) return true;
         // 分值 "（2分）" / "2分"、填空 ____、题号 "第1题"
+        //
+        // 但分值单独不算数：「(2分) 答案保存成功」也命中这个正则。
+        // 剥掉分值/题型标记后必须有实质内容，否则这屏只有标记没有题。
+        // 2026-11-30 踩到：滚动式考试页答完一题弹提示，被当题目送去模型。
         if (java.util.regex.Pattern.compile("[(（]\\s*\\d+(\\.\\d+)?\\s*分\\s*[)）]")
-                .matcher(t).find()) return true;
+                .matcher(t).find()) {
+            String bare = t.replaceAll("[(（]\\s*\\d+(\\.\\d+)?\\s*分\\s*[)）]", " ")
+                    .replaceAll("单选题|多选题|判断题|填空题|简答题|不定项", " ")
+                    .replaceAll("[\\s\\p{Punct}]", "");
+            return bare.length() >= MIN_HAN_LEN;
+        }
         if (t.contains("____") || t.contains("（ ）")) return true;
         return false;
     }
@@ -1016,11 +1054,15 @@ public class ReaderService extends AccessibilityService {
                 String struct = readStructured();
                 // 但滚动式页面抽出来的 structured 是垃圾（stem="(2分)"、opts=0）。
                 // 服务端优先用 structured，这份垃圾会盖掉视觉从图里读到的真题干。
-                // 判据同 forceNext：汉字太少就是没抽到东西，宁可不传。
+                //
+                // 判据用「有没有选项」而不是「汉字够不够」：
+                // 「(2分) 答案保存成功」汉字 7 个，看着挺厚，其实一个选项都没有，
+                // 送过去只会让服务端把它当简答题答。没有选项就是没抽到题目结构。
                 String q0 = a11yText == null ? "" : a11yText;
-                boolean thin = countHan(q0) < MIN_HAN_LEN;
+                boolean thin = countOptions(struct) < 2;
                 if (thin) {
-                    Log.d(TAG, "OCR fallback: a11y text too thin (han=" + countHan(q0)
+                    Log.d(TAG, "OCR fallback: no options in structured (opts="
+                            + countOptions(struct) + ", han=" + countHan(q0)
                             + "), drop structured + question, vision reads the image");
                     struct = "";
                     q0 = "";
