@@ -400,10 +400,20 @@ t('manager 把 visionMode 传给子进程', async () => {
 t('视觉解析失败要重试一次', () => {
   // 退回 OCR 的代价很大（第 1 题 OCR 只读到 2 选项，直接答不了），
   // 而视觉重试一次通常就对了。多花 5s 换一个能用的答案划算。
-  assert.ok(src.includes('第一次解析失败'), '必须有重试逻辑');
-  const i = src.indexOf('第一次解析失败');
-  const seg = src.slice(i, i + 300);
-  assert.ok(seg.includes('engineQoderVisionFull'), '重试必须再调一次视觉');
+  //
+  // 现在有两条视觉路径（多题/单题），两条都必须有重试。
+  const hits = [...src.matchAll(/第一次解析失败/g)].map((m) => m.index);
+  assert.ok(hits.length >= 2, `多题和单题两条路径都要重试，实际 ${hits.length} 处`);
+  assert.ok(src.includes('engineQoderVisionMulti'), '多题路径必须存在');
+  assert.ok(src.includes('engineQoderVisionFull'), '单题路径必须存在');
+  // 每条重试都必须紧接着再调一次视觉，不能只是打了日志
+  for (const i of hits) {
+    const seg = src.slice(i, i + 300);
+    assert.ok(
+      seg.includes('engineQoderVisionMulti') || seg.includes('engineQoderVisionFull'),
+      '重试必须再调一次视觉',
+    );
+  }
 });
 
 t('fast 档走视觉时用快模型', () => {
@@ -518,6 +528,83 @@ t('非题目页直接回 none，不退回 OCR', () => {
   assert.ok(i > 0, '必须有 notQuestion 的专门分支');
   const seg = src.slice(i, i + 500);
   assert.ok(seg.includes("source: 'none'"), '必须直接回 none');
+});
+
+console.log('\n=== 15. 多题识别（滚动式考试页）===');
+// 滚动式页面一屏能显示 3~5 道题。逐题按 Vol+ 要 5 次截图 + 5 次模型调用，
+// 用户还得手动滚动对位。一张截图本来就包含这几道题的全部信息。
+
+const parseVisionMulti = mod.__test_parseVisionMulti;
+
+t('多题：一屏 3 道题全部解析', () => {
+  const r = parseVisionMulti(JSON.stringify({
+    questions: [
+      { type: 'single', stem: '校园内发生火灾事故直接责任人为学生的由谁处理执行？',
+        options: ['保卫处', '学生管理部门', '纪委', '工会'], indices: [1] },
+      { type: 'single', stem: '学校各单位为本单位消防安全责任人，下列说法正确的是？',
+        options: ['教师', '领导班子', '党政负责人', '主任'], indices: [2] },
+      { type: 'multi', stem: '下列关于消防设施维护的说法，正确的有（ ）。',
+        options: ['每月检查', '可以挪用', '保持畅通', '损坏报修'], indices: [0, 2, 3] },
+    ],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.questions.length, 3);
+  assert.equal(r.questions[0].indices[0], 1);
+  assert.equal(r.questions[2].type, 'multi');
+  assert.deepEqual(r.questions[2].indices, [0, 2, 3]);
+  // 选项要带 key（下游 renderAnswer 依赖）
+  assert.equal(r.questions[0].options[0].key, 'A');
+});
+
+t('多题：模型只返回单个对象也能兼容', () => {
+  // 模型有时会「贴心地」只给一道题，不带 questions 数组
+  const r = parseVisionMulti(JSON.stringify({
+    stem: '下列说法正确的是什么？', options: ['甲', '乙'], indices: [0],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.questions.length, 1);
+});
+
+t('多题：空屏判非题目页', () => {
+  const r = parseVisionMulti(JSON.stringify({ questions: [] }));
+  assert.equal(r.ok, false);
+  assert.equal(r.notQuestion, true);
+});
+
+t('多题：混入非题目时只剔除那一道', () => {
+  // 单题校验（题目页判据）要逐题生效，不能因为一道不合格就整屏丢弃
+  const r = parseVisionMulti(JSON.stringify({
+    questions: [
+      { stem: '微信', options: ['通讯录', '发现'], indices: [0] },      // 非题目
+      { stem: '下列说法正确的是什么？', options: ['甲', '乙'], indices: [1] },
+    ],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.questions.length, 1);
+  assert.ok(r.questions[0].stem.includes('下列说法'));
+});
+
+t('多题：选项不足的题被剔除', () => {
+  const r = parseVisionMulti(JSON.stringify({
+    questions: [
+      { stem: '下列说法正确的是什么？', options: ['只有一个'], indices: [0] },
+      { stem: '下列说法正确的是什么？', options: ['甲', '乙'], indices: [0] },
+    ],
+  }));
+  assert.equal(r.questions.length, 1);
+});
+
+t('多题：默认开启，可被请求/环境变量关掉', () => {
+  assert.ok(src.includes('ANSWER_VISION_MULTI'), '要有环境变量开关');
+  assert.ok(src.includes('reqMulti'), '要支持按请求覆盖');
+  assert.ok(src.includes("ANSWER_VISION_MULTI !== '0'"), '默认应为开');
+});
+
+t('多题：非题目页直接回 none，不退回 OCR', () => {
+  const i = src.indexOf('vision-multi] 判定非题目页');
+  assert.ok(i > 0, '多题路径要有非题目页分支');
+  const seg = src.slice(i, i + 400);
+  assert.ok(seg.includes("source: 'none'"), '要直接回 none');
 });
 
 console.log('\n' + '='.repeat(56));

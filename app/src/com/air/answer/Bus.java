@@ -21,13 +21,20 @@ public final class Bus {
         public final String type;      // single | multi | judge | blank | short | ""
         public final long ms;
         public final long at;
+        /** 多题识别时这一屏答了几道；单题/文本路径恒为 1 */
+        public final int count;
 
         Msg(String q, String a, String s, String t, long ms) {
+            this(q, a, s, t, ms, 1);
+        }
+
+        Msg(String q, String a, String s, String t, long ms, int count) {
             this.question = q == null ? "" : q;
             this.answer = a == null ? "" : a;
             this.source = s == null ? "" : s;
             this.type = t == null ? "" : t;
             this.ms = ms;
+            this.count = Math.max(1, count);
             this.at = System.currentTimeMillis();
         }
     }
@@ -68,7 +75,12 @@ public final class Bus {
 
     /** 一条答案到达（带题目原文 + 来源 + 题型） */
     public static void publishV2(String question, String answer, String source, String type, long ms) {
-        Msg m = new Msg(question, answer, source, type, ms);
+        publishV2(question, answer, source, type, ms, 1);
+    }
+
+    public static void publishV2(String question, String answer, String source, String type,
+                                 long ms, int count) {
+        Msg m = new Msg(question, answer, source, type, ms, count);
         last = m;
         for (Listener l : listeners) {
             try { l.onUpdate(m); } catch (Throwable ignored) {}

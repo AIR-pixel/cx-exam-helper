@@ -337,6 +337,113 @@ async function engineQoderVisionFull(image, fast = false) {
 }
 
 /**
+ * 整屏一次识别**所有**题目（滚动式考试页专用）。
+ *
+ * ── 为什么要有这个 ──
+ *
+ * 滚动式考试页一屏能看到 3~5 道题，逐题按 Vol+ 一遍：
+ *   · 每题一次截图 + 一次模型调用，5 道题就是 5 次
+ *   · 用户得手动滚动、对位、再按，很麻烦
+ *   · 同一屏的内容重复上传，纯浪费
+ *
+ * 而一张截图本来就包含了这几道题的全部信息。让模型一次读完、一次答完，
+ * 是同样的钱办 5 件事。
+ *
+ * ── 输出契约 ──
+ *
+ *   {"questions":[
+ *      {"type":"single","stem":"...","options":["...","..."],"indices":[0]},
+ *      {"type":"multi", ...}
+ *   ]}
+ *
+ * 按图上从上到下的顺序返回。不要求带题号（图里可能没有，或有重复编号）。
+ */
+async function engineQoderVisionMulti(image, fast = false) {
+  const b64 = await imageToBase64(image);
+  if (!b64) throw new Error('图片解码失败');
+  if (b64.startsWith('__SVG__')) throw new Error('SVG 走文本抽取，不需要视觉');
+
+  const mime = detectImageMime(b64);
+  const url = `data:${mime};base64,${b64}`;
+
+  const sys = [
+    '你是答题助手，回答中国高校在线课程/普法竞赛的客观题。',
+    '这张手机截图里可能有**多道题**（滚动式页面一屏能显示好几道）。',
+    '把能看到的每一道题都找出来并作答。',
+    '',
+    '截图里除了题目还有：状态栏（时间/电量/信号）、网页标题栏、倒计时、',
+    '答题进度（如 8/50）、上一题/下一题按钮、底部广告 —— 这些都不是题目，忽略。',
+    '如果某道题被屏幕边缘截断（只有半个题干或部分选项），跳过它，不要猜。',
+    '',
+    '严格只输出这个 JSON，不要解释、不要 markdown 围栏：',
+    '{"questions":[',
+    '  {"type":"single|multi|judge|blank|short",',
+    '   "stem":"题干原文",',
+    '   "options":["A项原文","B项原文",...],',
+    '   "indices":[选中项下标，0 基]}',
+    ']}',
+    '',
+    '按图上从上到下的顺序排列。',
+    '单选题和判断题只给一个下标；多选题给多个。填空题/简答题 options 给空数组、indices 给空数组。',
+    '选项原文照抄图里的文字，不要改写、不要编号（不要带 "A." 前缀）。',
+    '如果这一屏一道题都没有，输出 {"questions":[]}。',
+  ].join('\n');
+
+  return qoderChat(
+    [
+      { role: 'system', content: sys },
+      { role: 'user', content: '看这张截图，把能看到的题目全部找出来并作答。' },
+    ],
+    {
+      model: fast
+        ? (process.env.QODER_FAST_MODEL || 'mmodel')
+        : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel'),
+      images: [url],
+      ...(fast ? { reasoningEffort: process.env.QODER_FAST_EFFORT || 'minimal' } : {}),
+      timeoutMs: Number(process.env.ANSWER_VL_TIMEOUT_MS || 90000),
+    },
+  );
+}
+
+/**
+ * 解析 engineQoderVisionMulti 的返回。
+ *
+ * 逐题复用单题的校验规则（剥前缀、题目页判据），保证两边的接受标准一致 ——
+ * 否则会出现「单题模式能答、多题模式跳过」这种前后不一致。
+ *
+ * @returns {{ok:boolean, questions?:Array, reason?:string, notQuestion?:boolean}}
+ */
+function parseVisionMulti(raw) {
+  const j = extractJsonLoose(raw);
+  if (!j) return { ok: false, reason: '视觉返回不是 JSON' };
+
+  // 容忍模型返回单个对象而不是数组（它有时会「贴心地」只给一道）
+  let list = j.questions;
+  if (!Array.isArray(list)) {
+    if (j.stem) list = [j];
+    else return { ok: false, reason: '视觉返回没有 questions 数组' };
+  }
+
+  const questions = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const one = parseVisionFull(JSON.stringify(item));
+    if (!one.ok) continue;   // 单题校验没过（不像题目 / 选项不足）就跳过这一道
+    questions.push({
+      type: one.type,
+      stem: one.stem,
+      options: one.options.map((t, i) => ({ key: String.fromCharCode(65 + i), text: t })),
+      indices: one.indices,
+    });
+  }
+
+  if (!questions.length) {
+    return { ok: false, notQuestion: true, reason: '这一屏没有可识别的题目' };
+  }
+  return { ok: true, questions };
+}
+
+/**
  * 把 engineQoderVisionFull 的返回解析成标准的 solve() 结果。
  *
  * 和文本路径的区别：这里 q 是模型自己读出来的，不是 OCR 拼的。
@@ -1373,6 +1480,7 @@ const server = http.createServer(async (req, res) => {
       let force = false;
       let fast = false;
       let reqVision = '';
+      let reqMulti = null;
       try {
         const j = JSON.parse(body);
         text = j.question || '';
@@ -1387,6 +1495,8 @@ const server = http.createServer(async (req, res) => {
         fast = j.fast === true;
         // 视觉模式（手机端可按请求覆盖环境变量）：'' | 'first' | 'only'
         reqVision = typeof j.vision === 'string' ? j.vision : '';
+        // 多题模式覆盖：null = 用默认（开），true/false = 强制
+        reqMulti = typeof j.multi === 'boolean' ? j.multi : null;
       } catch { text = body; }
       const t0 = Date.now();
 
@@ -1407,6 +1517,95 @@ const server = http.createServer(async (req, res) => {
       //
       // 手机端可以按请求传 vision:"first"/"only" 覆盖，方便对比实测。
       const visionMode = (reqVision || process.env.VISION_MODE || 'first').toLowerCase();
+
+      // ── 多题模式（默认开）──
+      //
+      // 滚动式考试页一屏能显示 3~5 道题。逐题按 Vol+ 要 5 次截图 + 5 次模型
+      // 调用，用户还得手动滚动对位。而一张截图本来就包含这几道题的全部信息 ——
+      // 让模型一次读完、一次答完，同样的钱办 5 件事。
+      //
+      // 关掉的办法：请求里传 multi:false，或环境变量 ANSWER_VISION_MULTI=0。
+      // 单题模式仍保留（老版式一屏一题时它更快，因为 prompt 短）。
+      const multiMode = reqMulti !== null
+        ? reqMulti
+        : process.env.ANSWER_VISION_MULTI !== '0';
+
+      if (image && visionMode !== 'off' && multiMode
+          && (engineMode === 'qoder' || engineMode === 'auto')) {
+        try {
+          console.log(`[vision-multi] 整屏找全部题目 model=${fast
+            ? (process.env.QODER_FAST_MODEL || 'mmodel')
+            : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel')} fast=${fast}`);
+          let mraw = await engineQoderVisionMulti(image, fast);
+          let m = parseVisionMulti(mraw);
+
+          // 解析失败重试一次，理由同单题模式
+          if (!m.ok && !m.notQuestion) {
+            console.warn(`[vision-multi] 第一次解析失败（${m.reason}），重试一次`);
+            mraw = await engineQoderVisionMulti(image, fast);
+            m = parseVisionMulti(mraw);
+          }
+
+          if (m.ok) {
+            const answered = m.questions.map((q) => {
+              const norm = {
+                mode: 'json',
+                type: q.type,
+                params: q.indices.length > 1
+                  ? { indicesJson: JSON.stringify(q.indices) }
+                  : { selectedIndex: q.indices[0] },
+              };
+              return {
+                ...q,
+                answer: renderAnswer(norm, q),
+                stableKey: `${q.stem}|${q.options.map((o) => o.text).join('|')}`,
+              };
+            }).filter((q) => q.answer);
+
+            if (answered.length) {
+              // 浮层显示的正文：多题按题号分块，用户能一屏看全
+              const shown = answered
+                .map((q, i) => `${i + 1}. ${q.answer}`)
+                .join('\n');
+              const ms = Date.now() - t0;
+              console.log(`[vision-multi] ${ms}ms 共 ${answered.length} 题 => `
+                + answered.map((q) => q.answer.slice(0, 30)).join(' / '));
+              pushAdd(`${shown}\n\n[vision-multi · ${answered.length}题 · ${ms}ms]`, 'answer');
+              return json(res, {
+                answer: shown,
+                source: 'vision',
+                type: answered.length === 1 ? answered[0].type : 'multi-block',
+                question: answered[0],
+                questions: answered,
+                count: answered.length,
+                screenHash: crypto.createHash('md5')
+                  .update(answered.map((q) => q.stableKey).join('||')).digest('hex'),
+                stableKey: answered.map((q) => q.stableKey).join('||'),
+                ms,
+              });
+            }
+            console.warn('[vision-multi] 全部渲染空答案，退回单题/OCR 路径');
+          } else if (m.notQuestion) {
+            console.log(`[vision-multi] 判定非题目页：${m.reason}`);
+            return json(res, {
+              answer: '这一屏没有题目',
+              source: 'none',
+              type: null,
+              question: null,
+              questions: [],
+              count: 0,
+              screenHash: '',
+              stableKey: '',
+              ms: Date.now() - t0,
+            });
+          } else {
+            console.warn(`[vision-multi] 不可用：${m.reason}，退回单题路径`);
+          }
+        } catch (e) {
+          console.warn(`[vision-multi] 失败：${e.message}，退回单题路径`);
+        }
+      }
+
       if (image && visionMode !== 'off' && (engineMode === 'qoder' || engineMode === 'auto')) {
         try {
           console.log(`[vision-first] 整屏交给模型 model=${fast
@@ -1556,6 +1755,7 @@ export const __test_shouldUseVision = shouldUseVision;
 export const __test_detectImageMime = detectImageMime;
 export const __test_renderAnswer = renderAnswer;
 export const __test_parseVisionFull = parseVisionFull;
+export const __test_parseVisionMulti = parseVisionMulti;
 export const __test_extractJsonLoose = extractJsonLoose;
 
 if (process.env.ANSWER_NO_LISTEN !== '1') {

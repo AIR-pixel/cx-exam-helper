@@ -247,7 +247,13 @@ public final class AnswerOverlay {
             scheduleAutoScroll(hasAnswer ? m.answer : null);
 
             StringBuilder meta = new StringBuilder(labelSource(m.source));
-            if (!type.isEmpty()) meta.append(" · ").append(labelType(type));
+            // 多题识别：显示「3 题」比显示 "multi-block" 直观得多。
+            // 一屏答了 3 道题，用户最想知道的就是这个数。
+            if (m.count > 1) {
+                meta.append(" · ").append(m.count).append(" 题");
+            } else if (!type.isEmpty()) {
+                meta.append(" · ").append(labelType(type));
+            }
             if (m.ms > 0) meta.append(" · ").append(m.ms).append("ms");
             metaView.setText(meta.toString());
 

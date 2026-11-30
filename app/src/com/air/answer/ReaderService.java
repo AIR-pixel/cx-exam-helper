@@ -1040,8 +1040,9 @@ public class ReaderService extends AccessibilityService {
                     return;
                 }
                 lastScreenHash = dedupKey;
-                Log.d(TAG, "OCR answer src=" + a.source + " type=" + a.type + " => " + a.text);
-                Bus.publishV2(a.stem, a.text, a.source, a.type, a.ms);
+                Log.d(TAG, "OCR answer src=" + a.source + " type=" + a.type
+                        + " count=" + a.count + " => " + a.text);
+                Bus.publishV2(a.stem, a.text, a.source, a.type, a.ms, a.count);
             } finally {
                 inFlight = false; inFlightSince = 0;
                 flushDeferredScan();   // 请求期间翻页了 → 补扫一次
@@ -1158,6 +1159,8 @@ public class ReaderService extends AccessibilityService {
         String screenHash = "";
         String stableKey = "";  // 题干+选项的稳定哈希，滚动/可见性变化不影响
         long ms = 0;
+        // 多题识别时这一屏共答了几道（单题/文本路径恒为 1）
+        int count = 1;
     }
 
     private Answer askPC(String question) {
@@ -1249,6 +1252,10 @@ public class ReaderService extends AccessibilityService {
             a.screenHash = j.optString("screenHash", "");
             a.stableKey = j.optString("stableKey", "");
             a.ms = j.optLong("ms", 0);
+            // 多题模式：服务端会带 count 和 questions[]。answer 字段已经是
+            // 拼好的多行文本（"1. C ...\n2. B ..."），浮层直接显示即可，
+            // 这里只把题数记下来给标题用。
+            a.count = Math.max(1, j.optInt("count", 1));
             JSONObject qj = j.optJSONObject("question");
             if (qj != null) {
                 a.stem = qj.optString("stem", "");
