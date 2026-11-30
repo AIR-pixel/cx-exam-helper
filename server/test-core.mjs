@@ -835,6 +835,43 @@ ok('判据：剥掉标记后判断有无实质内容', () => {
     core.stripMarkers('校园内发生火灾事故，直接责任人为学生的，由（ ）处理') !== '');
 });
 
+// ══════════════ force 路径不做任何判定 ══════════════
+//
+// air 2026-11-30：「我都主动点击读题了，还需要机器来确认是否有题吗」
+//
+// 这条是硬约束：force 分支里不许再出现「这屏是不是题目」的判据。
+// 历史上每加一道就踩一个坑，修一个踩坏另一个。
+
+ok('force 路径不做判定（手机端）', () => {
+  const java = readFileSync(
+    new URL('../app/src/com/air/answer/ReaderService.java', import.meta.url), 'utf8');
+  const i = java.indexOf('if (forceNext) {');
+  ok('forceNext 分支存在', i > 0);
+  // 取到分支结束（下一个 return; 之后的花括号）
+  const seg = java.slice(i, java.indexOf('\n        }', i));
+  ok('forceNext 直接走 handleWithOcr', seg.includes('handleWithOcr(text, true, fast, vision)'));
+  // 不许再有这些判据
+  for (const bad of ['countHan(text)', 'countOptions(struct)', 'looksLikeQuestion(text)',
+    'isExamPage(text)', 'substantial', 'MIN_HAN_LEN']) {
+    ok(`forceNext 里不该有 ${bad}`, !seg.includes(bad), '按了就是按了，别猜');
+  }
+});
+
+ok('force 路径不做判定（服务端）', () => {
+  const i = src.indexOf('if (force && forceBody) {');
+  ok('force 分支存在', i > 0);
+  const seg = src.slice(i, src.indexOf('\n  }\n', i));
+  for (const bad of ['hasOpts', 'isUiFeedbackText(forceStem)', 'stemIsQ']) {
+    ok(`force 分支里不该有 ${bad}`, !seg.includes(bad), '按了就是按了，别猜');
+  }
+});
+
+ok('自动轮询仍要判（不能把闸门全拆了）', () => {
+  // force 跳过闸门，但自动轮询必须留 —— 它会在任何页面触发
+  ok('有 !force 守卫', src.includes('if (!force) {'));
+  ok('自动轮询仍用 isUiFeedback', src.includes('isUiFeedbackText(stem)'));
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

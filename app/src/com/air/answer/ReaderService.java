@@ -536,65 +536,34 @@ public class ReaderService extends AccessibilityService {
         if (inFlight) { deferredScan = true; return; }
         String text = readAllWindows();
 
-        // ── 主动识别模式（Vol- 长按）───────────────────────────────
-        // 用户已经明确按了「读这一屏」，所以这里跳过所有「猜是不是题目」的闸门。
-        // 陌生 App（雨课堂/问卷星/任意题库）没有 交卷/下一题 这些文案，
-        // isExamPage 必然 false、looksLikeQuestion 也可能 false，
-        // 走正常路径会在第一道闸门就 return，功能等于不存在。
-        // 策略：有文字就送（让模型自己判断），没文字就走 OCR 兜底。
+        // ── 主动识别：用户按了，就截图交给模型，不做任何判断 ──────────
+        //
+        // air 2026-11-30 明确要求：「所有题目直接截图交给模型不就完了吗，
+        // 为什么还要去识别问题，搞各种奇怪的判定，我都主动点击读题了，
+        // 还需要机器来确认是否有题吗」
+        //
+        // 对。之前的实现一直在猜「这一屏有没有题」：
+        //   countHan >= 6？有没有 ≥2 个选项？像不像题目？isExamPage？
+        // 每个判据都踩过坑，而且每次修一个就踩坏另一个：
+        //   · 「(2分) 答案保存成功」汉字 7 个 → 判成有内容 → 模型把提示语当题答
+        //   · 「(2分)」汉字 2 个 → 判成没内容 → 走截图，反而对了
+        //   · 滚动页 a11y 只有标记 → 各种误判
+        //
+        // 根本问题是**这些判断本来就不该存在**。用户主动按了按钮，
+        // 就是明确说「读这一屏」—— 机器没有任何信息能比这个更权威。
+        // 而且截图里本来就包含 a11y 能读到的全部文字，走文本路径没有任何优势，
+        // 只是省几十 KB 上传 —— 换来一堆误判，完全不值。
+        //
+        // 所以：force 路径一律截图 → 视觉模型看整屏 → 它自己找题、自己判断
+        // 有没有题。判错是模型的事，它比这些正则准得多。
         if (forceNext) {
             forceNext = false;
             final boolean fast = fastNext;
             fastNext = false;
             final String vision = visionNext;
             visionNext = null;
-
-            // ── 判据：有没有抽到选项，而不是「有多少汉字」──
-            //
-            // 原来用 countHan(text) >= 6 判「有实质内容就发文本」，这是错的。
-            // a11y 读到的文本混着页面提示语：
-            //   · "(2分) 答案保存成功"  → 汉字 7 个 → 判定有内容 → 发文本
-            //     → 模型只能把提示语当题目答回来，浮层显示「答案保存成功」
-            //   · "(2分)"               → 汉字 2 个 → 截图视觉 → 能看到真题
-            // 于是用户看到的现象是「有的题说没题目，有的直接返回答案保存成功」，
-            // 分界线莫名其妙。2026-11-30 踩到。
-            //
-            // 正确的判据是**客观题一定有选项**：
-            //   · 抽到 ≥2 个选项 → a11y 文本里确实有题目结构 → 发文本（快）
-            //   · 抽不到选项     → 要么是图片题，要么 a11y 只暴露了标记 → 截图
-            //
-            // 汉字数只能当辅助：用于排除「连选项都没抽到但文本很长」的噪音页。
-            String struct = readStructured();
-            int optCount = countOptions(struct);
-            int han = countHan(text);
-            boolean hasOptions = optCount >= 2;
-            // 判断题可能只有 2 个选项（正确/错误），也算有选项
-            boolean looksReal = hasOptions;
-            Log.d(TAG, "FORCE scan: chars=" + text.length()
-                    + " han=" + han
-                    + " opts=" + optCount
-                    + " hasOptions=" + hasOptions
-                    + " fast=" + fast
-                    + " vision=" + vision
-                    + " isExamPage=" + isExamPage(text)
-                    + " looksLikeQ=" + looksLikeQuestion(text));
-
-            if (looksReal) {
-                // a11y 里有选项 → 文本路径够用
-                if (isImageQuestion(struct)) {
-                    String imgUrl = firstImageUrl();
-                    if (!imgUrl.isEmpty()) { handleWithImageUrl(text, imgUrl, true, fast, vision); return; }
-                    handleWithOcr(text, true, fast, vision);
-                    return;
-                }
-                handleText(text, true, fast, vision);
-                return;
-            }
-
-            // 抽不到选项 → 截图让视觉看整屏。滚动式页面/图片题/只暴露标记的页面
-            // 都在这一类。视觉比 a11y 文本可靠得多，这是主路径。
-            Log.d(TAG, "FORCE scan: no options (opts=" + optCount + ", han=" + han
-                    + "), go vision/OCR");
+            Log.d(TAG, "FORCE scan: 直接截图交给模型（不做任何判定）chars=" + text.length()
+                    + " fast=" + fast + " vision=" + vision);
             handleWithOcr(text, true, fast, vision);
             return;
         }
@@ -1049,23 +1018,24 @@ public class ReaderService extends AccessibilityService {
                     return;
                 }
                 Log.d(TAG, "OCR fallback: sending " + (img.length() / 1024) + "KB image");
-                // 把区域抽取结果一起上送：服务端靠「有选项无题干」判定这是图片题，
-                // 才能让 OCR 文本接管题干，而不是拿空壳 structured 覆盖掉 OCR。
-                String struct = readStructured();
-                // 但滚动式页面抽出来的 structured 是垃圾（stem="(2分)"、opts=0）。
-                // 服务端优先用 structured，这份垃圾会盖掉视觉从图里读到的真题干。
-                //
-                // 判据用「有没有选项」而不是「汉字够不够」：
-                // 「(2分) 答案保存成功」汉字 7 个，看着挺厚，其实一个选项都没有，
-                // 送过去只会让服务端把它当简答题答。没有选项就是没抽到题目结构。
-                String q0 = a11yText == null ? "" : a11yText;
-                boolean thin = countOptions(struct) < 2;
-                if (thin) {
-                    Log.d(TAG, "OCR fallback: no options in structured (opts="
-                            + countOptions(struct) + ", han=" + countHan(q0)
-                            + "), drop structured + question, vision reads the image");
+                String struct;
+                String q0;
+                if (force) {
+                    // 用户主动按了 → 只发截图，a11y 文本和 structured 一律不带。
+                    //
+                    // 为什么：a11y 文本里混着「答案保存成功」这类提示语，
+                    // structured 也可能是 "(2分)" 这种空壳。带着它们只会让
+                    // 服务端和模型分心 —— 截图里本来就有全部信息。
+                    //
+                    // 之前用「有没有 ≥2 个选项」判断要不要带，等于又在猜
+                    // 「这一屏有没有题」。air 说得对：按了就是按了，别猜。
                     struct = "";
                     q0 = "";
+                    Log.d(TAG, "OCR fallback: force → 只发截图，不带 a11y 文本");
+                } else {
+                    // 自动轮询：带 structured 让服务端判图片题（有选项无题干）
+                    struct = readStructured();
+                    q0 = a11yText == null ? "" : a11yText;
                 }
                 Answer a = askPC(q0, img, struct == null ? "" : struct);
                 if (a == null) return;
