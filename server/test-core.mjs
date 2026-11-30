@@ -947,6 +947,33 @@ ok('响应头已发出时不再 writeHead', () => {
   ok('catch 用 e.statusCode', srv.includes('e && e.statusCode ? e.statusCode : 500'));
 });
 
+// ══════════════ review 2026-11-30：引擎挂了不能说成「没有题目」 ══════════════
+//
+// 三层兜底各自只 console.warn，最后 source=none 时文案统一是
+// 「未识别到题目（当前页面不是答题页）」。
+// PAT 过期 → 两次视觉 401 → OCR 没起 → 用户以为是 App 或页面问题。
+
+ok('错误原因被收集并区分呈现', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 visionErrors 收集', srv.includes('const visionErrors = []'));
+  // 三条路径都要往里记
+  ok('vision-multi 记错误', srv.includes('visionErrors.push(`vision-multi:'));
+  ok('vision-first 记错误', srv.includes('visionErrors.push(`vision-first:'));
+  ok('ocr 记错误', srv.includes('visionErrors.push(`ocr:'));
+  // source=none + 有错误 → 降级成 error，文案点明「不是没有题目」
+  ok('none+错误 降级为 error', srv.includes("source = 'error'"));
+  ok('文案点明不是没有题目', srv.includes('引擎错误（不是「没有题目」）'));
+  // 但「选项没读全」不能被覆盖成引擎错误 —— 那是另一回事
+  ok('选项不全不降级', srv.includes("r.reason !== 'options-incomplete'"));
+});
+
+ok('选项不全时带上 reason 标记', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('guard 返回 reason', srv.includes("reason: 'options-incomplete'"));
+  // 文案必须说「请滚动」，不能和「没有题目」混淆
+  ok('文案指向滚动', srv.includes('请滚动让选项露全后重按'));
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

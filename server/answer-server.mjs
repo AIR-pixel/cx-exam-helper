@@ -452,6 +452,46 @@ function parseVisionMulti(raw) {
 }
 
 /**
+ * 判断渲染结果是不是「占位垃圾」。
+ *
+ * 2026-11-30 真机踩到：桌面截图 force 识别，模型（被 force 强制继续后）
+ * 把它当简答题回 `{}`，renderAnswer 把空 params 渲染成字面量 `"{}"`，
+ * 浮层上就显示了一个 `{}`。
+ *
+ * 这类结果的特征是「看着非空，实际没有任何信息」：
+ *   · "{}" / "[]" / "null" / "undefined"
+ *   · 只有标点（"()" "（ ）"）
+ *   · 单字符占位（"?" "-" "。"）
+ */
+function isPlaceholderAnswer(s) {
+  const t = String(s == null ? '' : s).trim();
+  if (!t) return true;
+  if (/^[{[]\s*[}\]]$/.test(t)) return true;
+  if (/^(null|undefined|None|nil)$/i.test(t)) return true;
+  // 模型对「没有题目」的图会回一段错误 JSON：
+  //   {"error":"未提供可作答的题目"}
+  // 这不是答案，是「答不了」的说明。整段以 { 开头、以 } 结尾且能解析成
+  // 带 error 字段的对象 → 占位。
+  if (/^\{[\s\S]*\}$/.test(t)) {
+    try {
+      const o = JSON.parse(t);
+      if (o && typeof o === 'object') {
+        if (o.error || o.reason || o.message) return true;
+        // 空对象或只有空值字段
+        const vals = Object.values(o).filter((v) => v != null && String(v).trim());
+        if (!vals.length) return true;
+      }
+    } catch { /* 解析不了就继续往下判 */ }
+  }
+  // 去掉空白和标点后什么都不剩
+  const bare = t.replace(/[\s\-—–_.,，。、;；:：!！?？'"“”‘’()（）\[\]{}【】<>《》]/g, '');
+  if (!bare) return true;
+  // 只剩一个字符且是常见占位符
+  if (bare.length === 1 && /[?？xX*＊]/.test(bare)) return true;
+  return false;
+}
+
+/**
  * 把 engineQoderVisionFull 的返回解析成标准的 solve() 结果。
  *
  * 和文本路径的区别：这里 q 是模型自己读出来的，不是 OCR 拼的。
@@ -1174,6 +1214,10 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
   const optCount = (q.options || []).length;
   if ((q.type === 'single' || q.type === 'multi') && optCount < 3) {
     console.error(`[guard] ${q.type} 题只有 ${optCount} 个选项，拒绝作答`);
+    // source 用 'none' 是为了让手机端不糊浮层（这条不是答案）。
+    // 但文案必须明确说「选项没读全」，不能和「这一屏没有题目」混为一谈 ——
+    // 用户看到「没有题目」会去检查页面，实际只需要往下滚一点。
+    // review 2026-11-30（S7 相关）。
     return {
       answer: optCount === 0
         ? '没读到选项，请滚动让选项露出来后重按'
@@ -1181,6 +1225,8 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
       source: 'none',
       question: q,
       structured,
+      // 标记原因，让上层能区分「选项不全」和「真的没题」
+      reason: 'options-incomplete',
     };
   }
 
@@ -1275,8 +1321,16 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
 
   // 渲染出空串 = 模型给了越界下标之类无法映射的结果。别把空答案交给手机端
   // （浮层会显示空白，用户以为卡住了），明确报出来。
-  if (!rendered) {
-    console.error(`[render] 空答案 raw="${String(raw).slice(0, 120)}" type=${q.type} opts=${(q.options || []).length}`);
+  //
+  // 占位检查（2026-11-30）：模型对「不是题目」的图会回
+  //   {"error":"未提供可作答的题目"}
+  // renderAnswer 把整个对象序列化成字符串返回，于是浮层上出现
+  // 一段 JSON。实测：桌面截图 force 识别 → 浮层显示
+  //   {"error":"未提供可作答的题目"}
+  // 这类结果必须当「没有有效答案」处理，不是当答案展示。
+  if (!rendered || isPlaceholderAnswer(rendered)) {
+    console.error(`[render] 空/占位答案 raw="${String(raw).slice(0, 120)}" `
+      + `rendered="${String(rendered).slice(0, 60)}" type=${q.type} opts=${(q.options || []).length}`);
     return {
       answer: '模型回答格式异常，请再按一次',
       source: 'error',
@@ -1619,6 +1673,17 @@ const server = http.createServer(async (req, res) => {
       } catch { text = body; }
       const t0 = Date.now();
 
+      // 收集各条路径的失败原因。
+      //
+      // review 2026-11-30（S4）：三层兜底（vision-multi → vision-first → OCR）
+      // 各自只 console.warn，最后落到 source=none 时文案统一是
+      // 「未识别到题目（当前页面不是答题页）」。
+      // 但「引擎全挂」和「这屏真的没题」是两回事：
+      //   · PAT 过期 → 两次视觉 401 → OCR 服务没起 → 用户看到「没有题目」
+      //   · 实际是配置问题，用户会一直以为是 App 或页面的问题
+      // 现在把原因累进来，source=none 时区分呈现。
+      const visionErrors = [];
+
       // ── 视觉主路径（VISION_MODE=first）──
       //
       // 整屏截图直接交给模型，由它自己找题目、选项、题型 —— 不做 OCR，
@@ -1679,7 +1744,7 @@ const server = http.createServer(async (req, res) => {
                 answer: renderAnswer(norm, q),
                 stableKey: `${q.stem}|${q.options.map((o) => o.text).join('|')}`,
               };
-            }).filter((q) => q.answer);
+            }).filter((q) => q.answer && !isPlaceholderAnswer(q.answer));
 
             if (answered.length) {
               // 浮层显示的正文：多题按题号分块，用户能一屏看全
@@ -1705,23 +1770,44 @@ const server = http.createServer(async (req, res) => {
             }
             console.warn('[vision-multi] 全部渲染空答案，退回单题/OCR 路径');
           } else if (m.notQuestion) {
-            console.log(`[vision-multi] 判定非题目页：${m.reason}`);
-            return json(res, {
-              answer: '这一屏没有题目',
-              source: 'none',
-              type: null,
-              question: null,
-              questions: [],
-              count: 0,
-              screenHash: '',
-              stableKey: '',
-              ms: Date.now() - t0,
-            });
+            // force 时不能一票否决。
+            //
+            // review 2026-11-30（S7）：用户主动按了 Vol+，模型说「这屏没题」
+            // 就直接返回「这一屏没有题目」，用户按了等于没按。
+            // 模型判错的情况确实存在（题目被浮层遮住、版式特殊），
+            // 而用户的眼睛比模型可靠 —— 他说有题就是有题。
+            // 所以 force 时继续往下走：单题视觉 → OCR，多给几次机会。
+            if (force) {
+              console.log(`[vision-multi] 判定非题目页（${m.reason}），但 force=true → 继续尝试`);
+              visionErrors.push(`vision-multi: 模型判定无题（${m.reason}）`);
+            } else {
+              console.log(`[vision-multi] 判定非题目页：${m.reason}`);
+              return json(res, {
+                answer: '这一屏没有题目',
+                source: 'none',
+                type: null,
+                question: null,
+                questions: [],
+                count: 0,
+                screenHash: '',
+                stableKey: '',
+                ms: Date.now() - t0,
+              });
+            }
           } else {
             console.warn(`[vision-multi] 不可用：${m.reason}，退回单题路径`);
+            visionErrors.push(`vision-multi: ${m.reason}`);
           }
         } catch (e) {
+          // 不再静默吞掉。
+          //
+          // review 2026-11-30（S4）：原来三层兜底（vision-multi → vision-first
+          // → OCR）各自只 console.warn，最后落到 source=none 时文案是
+          // 「未识别到题目（当前页面不是答题页）」。
+          // 用户以为页面不对，实际可能是 PAT 过期 / 引擎 401 / OCR 服务没起。
+          // /health 也看不出来（那里只看启动时的可用性）。
           console.warn(`[vision-multi] 失败：${e.message}，退回单题路径`);
+          visionErrors.push(`vision-multi: ${e.message}`);
         }
       }
 
@@ -1762,7 +1848,13 @@ const server = http.createServer(async (req, res) => {
                 : { selectedIndex: v.indices[0] },
             };
             const vanswer = renderAnswer(vnorm, vq);
-            if (vanswer) {
+            // `if (vanswer)` 不够 —— 模型对「不是题目」的图会回 {}，
+            // renderAnswer 把空 params 渲染成字面量 "{}"，是非空字符串，
+            // 于是被当成有效答案贴到浮层上。
+            //
+            // 实测（2026-11-30）：桌面截图 force 识别 → 浮层显示「{}」。
+            // 这是 S8 的变种：简答/填空回空对象时没有任何内容校验。
+            if (vanswer && !isPlaceholderAnswer(vanswer)) {
               console.log(`[vision-first] ${Date.now() - t0}ms type=${v.type} `
                 + `opts=${vq.options.length} => ${vanswer.slice(0, 60)}`);
               const vstable = `${v.stem}|${vq.options.map((o) => o.text).join('|')}`;
@@ -1781,7 +1873,8 @@ const server = http.createServer(async (req, res) => {
                 ms: Date.now() - t0,
               });
             }
-            console.warn('[vision-first] 渲染空答案，退回 OCR 路径');
+            console.warn(`[vision-first] 渲染出占位/空答案（${JSON.stringify(vanswer)}），退回 OCR 路径`);
+            visionErrors.push(`vision-first: 模型未给出有效答案`);
           } else if (v.notQuestion) {
             // 视觉明确判定「这不是题目页」→ 直接回 none，不要再退回 OCR。
             //
@@ -1790,21 +1883,32 @@ const server = http.createServer(async (req, res) => {
             // 桌面天气组件被当成题目、浮层贴出整段天气 JSON。
             // 视觉模型看图比 OCR 文本更可靠地判断「这里有没有题」，它的
             // 否定结论应当直接采信。
-            console.log(`[vision-first] 判定非题目页：${v.reason}`);
-            return json(res, {
-              answer: '这一屏没有题目',
-              source: 'none',
-              type: null,
-              question: null,
-              screenHash: '',
-              stableKey: '',
-              ms: Date.now() - t0,
-            });
+            //
+            // 但 force 例外（review 2026-11-30 S7）：用户主动按了，
+            // 他说有题就是有题 —— 模型可能被浮层遮挡、版式特殊骗到。
+            // 这时继续走 OCR，多给一次机会，而不是让用户按了没反应。
+            if (force) {
+              console.log(`[vision-first] 判定非题目页（${v.reason}），但 force=true → 继续走 OCR`);
+              visionErrors.push(`vision-first: 模型判定无题（${v.reason}）`);
+            } else {
+              console.log(`[vision-first] 判定非题目页：${v.reason}`);
+              return json(res, {
+                answer: '这一屏没有题目',
+                source: 'none',
+                type: null,
+                question: null,
+                screenHash: '',
+                stableKey: '',
+                ms: Date.now() - t0,
+              });
+            }
           } else {
             console.warn(`[vision-first] 不可用：${v.reason}，退回 OCR 路径`);
+            visionErrors.push(`vision-first: ${v.reason}`);
           }
         } catch (e) {
           console.warn(`[vision-first] 失败：${e.message}，退回 OCR 路径`);
+          visionErrors.push(`vision-first: ${e.message}`);
         }
         // only 模式不退回 OCR —— 用户明确要求只走视觉，退回会让人分不清
         // 到底是哪条路径出的结果。直接报错，信息更明确。
@@ -1827,27 +1931,55 @@ const server = http.createServer(async (req, res) => {
       let ocrText = '';
       let ocrBoxes = null;
       if (image) {
-        const o = await ocrImageEx(image);
-        ocrText = o.text;
-        ocrBoxes = o.boxes;
-        if (ocrText) text = text ? text + '\n' + ocrText : ocrText;
+        try {
+          const o = await ocrImageEx(image);
+          ocrText = o.text;
+          ocrBoxes = o.boxes;
+          if (ocrText) text = text ? text + '\n' + ocrText : ocrText;
+        } catch (e) {
+          // OCR 服务没起 / 超时也要记下来，否则最终只会说「没有题目」
+          console.warn(`[ocr] 失败：${e.message}`);
+          visionErrors.push(`ocr: ${e.message}`);
+        }
       }
       // 原图同时留给视觉模型：OCR 读不出题干时直接让模型看图
       const r = await solve(text, structured, ocrText, force, image || '', ocrBoxes, fast);
       const from = req.socket.remoteAddress || '-';
       console.log(`[answer] ${Date.now() - t0}ms source=${r.source} type=${r.question?.type || '-'}`
-        + ` force=${force} fast=${fast} from=${from}`);
+        + ` force=${force} fast=${fast} from=${from}`
+        + (visionErrors.length ? ` errors=${visionErrors.length}` : ''));
+
+      // source=none 有两种完全不同的含义，必须区分：
+      //   · 引擎/OCR 有失败记录 → 是「引擎挂了」，不是「没有题目」
+      //   · 全程无错 → 模型确实判定这屏没题
+      //
+      // review 2026-11-30（S4）：以前两者都回「未识别到题目（当前页面不是
+      // 答题页）」，用户会一直去检查页面和 App，而真正的问题在 PAT 过期
+      // 或 OCR 服务没起，/health 也看不出来。
+      //
+      // 但 reason='options-incomplete' 是第三种情况：题在、选项没读全，
+      // 文案已经说了「请滚动」，不要再覆盖成「引擎错误」误导用户。
+      let answer = r.answer;
+      let source = r.source;
+      let errors = undefined;
+      if (source === 'none' && visionErrors.length && r.reason !== 'options-incomplete') {
+        source = 'error';
+        answer = `引擎错误（不是「没有题目」）：${visionErrors.join('；')}`;
+        errors = visionErrors;
+        console.warn(`[answer] 降级为 error：${visionErrors.join('；')}`);
+      }
+
       // 顺手推一条到推送队列：手机端如果用浏览器看着推送页，能看到同一份答案。
       // 不推 source=none 的空结果（那是「这屏不是答题页」，没信息量）。
-      if (r.source !== 'none') {
+      if (source !== 'none') {
         pushAdd(
-          `${r.answer}\n\n[${r.source} · ${r.question?.type || '-'} · ${Date.now() - t0}ms]`,
-          r.source === 'error' ? 'error' : 'answer',
+          `${answer}\n\n[${source} · ${r.question?.type || '-'} · ${Date.now() - t0}ms]`,
+          source === 'error' ? 'error' : 'answer',
         );
       }
       return json(res, {
-        answer: r.answer,
-        source: r.source,
+        answer,
+        source,
         type: r.question?.type || null,
         question: r.question,
         screenHash: r.structured.screenHash,
@@ -1855,6 +1987,7 @@ const server = http.createServer(async (req, res) => {
         // 手机端优先用它去重，避免拖动长题干时被误判成换题。
         stableKey: r.structured.stableKey || '',
         ms: Date.now() - t0,
+        ...(errors ? { errors } : {}),
       });
     }
 
@@ -1884,6 +2017,7 @@ export const __test_renderAnswer = renderAnswer;
 export const __test_parseVisionFull = parseVisionFull;
 export const __test_parseVisionMulti = parseVisionMulti;
 export const __test_extractJsonLoose = extractJsonLoose;
+export const __test_isPlaceholderAnswer = isPlaceholderAnswer;
 
 if (process.env.ANSWER_NO_LISTEN !== '1') {
   server.listen(PORT, BIND, () => {

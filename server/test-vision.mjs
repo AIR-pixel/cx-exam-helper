@@ -523,11 +523,16 @@ t('非题目页不重试', () => {
   assert.ok(src.includes('!v.notQuestion'), '重试条件必须排除 notQuestion');
 });
 
-t('非题目页直接回 none，不退回 OCR', () => {
+t('非题目页：force=false 直接回 none，force=true 继续尝试', () => {
   const i = src.indexOf('} else if (v.notQuestion)');
   assert.ok(i > 0, '必须有 notQuestion 的专门分支');
-  const seg = src.slice(i, i + 500);
-  assert.ok(seg.includes("source: 'none'"), '必须直接回 none');
+  const seg = src.slice(i, i + 1400);
+  assert.ok(seg.includes("source: 'none'"), '非 force 时要直接回 none');
+  // review 2026-11-30（S7）：用户主动按了 Vol+，模型说没题就一票否决
+  // 会让用户按了等于没按。force 时必须继续往下走。
+  assert.ok(seg.includes('if (force)'), 'force 时要分支处理');
+  assert.ok(/force[^;]{0,80}继续走 OCR/s.test(seg) || seg.includes('继续走 OCR'),
+    'force 时要继续走 OCR');
 });
 
 console.log('\n=== 15. 多题识别（滚动式考试页）===');
@@ -600,11 +605,12 @@ t('多题：默认开启，可被请求/环境变量关掉', () => {
   assert.ok(src.includes("ANSWER_VISION_MULTI !== '0'"), '默认应为开');
 });
 
-t('多题：非题目页直接回 none，不退回 OCR', () => {
+t('多题：非题目页 force 时不否决', () => {
   const i = src.indexOf('vision-multi] 判定非题目页');
   assert.ok(i > 0, '多题路径要有非题目页分支');
-  const seg = src.slice(i, i + 400);
-  assert.ok(seg.includes("source: 'none'"), '要直接回 none');
+  const seg = src.slice(i - 200, i + 900);
+  assert.ok(seg.includes("source: 'none'"), '非 force 时要直接回 none');
+  assert.ok(seg.includes('if (force)'), 'force 时要分支处理');
 });
 
 t('判断题不能被「不像题目」判据误杀', () => {
@@ -696,6 +702,31 @@ t('多题：单选+判断+填空混排全部保留', () => {
   assert.equal(r.ok, true);
   assert.equal(r.questions.length, 3, '三道题都要保留（含填空）');
   assert.deepEqual(r.questions.map((q) => q.type), ['single', 'judge', 'blank']);
+});
+
+t('占位答案不能贴到浮层上', () => {
+  // 2026-11-30 真机：桌面截图 force 识别，模型回 {}，
+  // renderAnswer 把空 params 渲染成字面量 "{}" —— 非空字符串，
+  // 骗过了 `if (vanswer)`，浮层上显示了一个 {}。
+  const isPlaceholder = mod.__test_isPlaceholderAnswer;
+  assert.equal(isPlaceholder('{}'), true, '{} 是占位');
+  assert.equal(isPlaceholder('[]'), true);
+  assert.equal(isPlaceholder('null'), true);
+  assert.equal(isPlaceholder(''), true);
+  assert.equal(isPlaceholder('  '), true);
+  assert.equal(isPlaceholder('（）'), true);
+  assert.equal(isPlaceholder('?'), true);
+  // 真答案不能被误杀
+  assert.equal(isPlaceholder('C 战前备战'), false);
+  assert.equal(isPlaceholder('A 正确'), false);
+  assert.equal(isPlaceholder('正确'), false);
+  assert.equal(isPlaceholder('人民战争思想的核心是依靠群众'), false);
+  // 模型对「没有题目」的图会回错误 JSON，那不是答案
+  assert.equal(isPlaceholder('{"error":"未提供可作答的题目"}'), true);
+  assert.equal(isPlaceholder('{"reason":"这一屏没有题目"}'), true);
+  // 但正常的字母答案不能被误杀
+  assert.equal(isPlaceholder('A ; C ; D'), false);
+  assert.equal(isPlaceholder('B 学生管理部门'), false);
 });
 
 console.log('\n' + '='.repeat(56));
