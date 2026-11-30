@@ -786,6 +786,45 @@ ok('answer-server：降级时浮层标明原因', () => {
   ok('主动占位仍标「占位」', src.includes('占位，非真实作答'));
 });
 
+// ══════════════ 题干太短：滚动式考试页 ══════════════
+//
+// 2026-11-30 踩到：滚动式考试页的 a11y 树只暴露了「单选题(2分)」这种分值标记，
+// 题干和选项一个都没读到。stripPrefix 之后 stem 只剩 "(2分)"，连续 6 次请求
+// 都拿它去问模型，模型每次回「题目内容缺失，无法作答」。
+// 用户看到的是「格式错误」。
+//
+// 判据：去掉标点空白后不足 8 个字符的 stem 不可能是一道题。
+
+ok('题干太短："(2分)" 要拦住', () => {
+  const src = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 stemBare 计算', src.includes('stemBare'));
+  ok('阈值是 6', /stemBare\.length < 6/.test(src));
+  ok('标点空白要剥掉', /replace\(\/\[\\s\\p\{P\}\]\/gu/.test(src));
+});
+
+ok('题干太短：真实题干不能被拦', () => {
+  // 去掉标点空白后仍 ≥6 字的都是真题
+  const stems = [
+    '下列说法正确的是',              // 8
+    '缓存命中测试题',                // 7 —— 阈值定 8 会误伤这个
+    '校园内发生火灾事故直接责任人为学生的',
+    '党的二十届五中全会审议通过了哪一文件',
+    '该酒店可能违反的义务包括',
+  ];
+  for (const s of stems) {
+    const bare = s.replace(/[\s\p{P}]/gu, '');
+    ok(`「${s}」(${bare.length}字) 不该被拦`, bare.length >= 6, `实际 ${bare.length}`);
+  }
+});
+
+ok('题干太短：短标记都要被拦', () => {
+  const marks = ['(2分)', '（2分）', '单选题', '上一题', '答题卡', '1/50', '交卷'];
+  for (const s of marks) {
+    const bare = s.replace(/[\s\p{P}]/gu, '');
+    ok(`「${s}」(${bare.length}字) 该被拦`, bare.length < 6, `实际 ${bare.length}`);
+  }
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

@@ -33,6 +33,19 @@ public class ReaderService extends AccessibilityService {
     private static final String TAG = "AnsReader";
     private static final int DEBOUNCE_MS = 250;
     private static final int MIN_TEXT_LEN = 6;
+
+    /**
+     * 「有实质文字」的汉字门槛。
+     *
+     * 为什么不能只数字符：滚动式考试页的 a11y 树只暴露了「单选题(2分)」，
+     * 6 个字符够了但一个字都不是题目。只看长度就会把 "(2分)" 送给模型，
+     * 模型回「题目内容缺失」—— 用户看到的是「格式错误」。
+     *
+     * 取 6：滚动页抽出的标记（「单选题」「(2分)」「上一题」「答题卡」）
+     * 汉字都在 3 个以内，6 足够区分；而实测有「缓存命中测试题」这种
+     * 7 字的短题干，阈值再高会误伤。
+     */
+    private static final int MIN_HAN_LEN = 6;
     private static final int MAX_ATTEMPTS = 6;
     private static final int RETRY_STEP_MS = 400;
 
@@ -535,13 +548,25 @@ public class ReaderService extends AccessibilityService {
             fastNext = false;
             final String vision = visionNext;
             visionNext = null;
+            // 滚动式考试页的坑：a11y 只暴露了「单选题(2分)」这种分值标记，
+            // 题干和选项一个都没有。字符数过了 MIN_TEXT_LEN（6），于是被判成
+            // 「有文字」直接送模型 —— 模型收到的是 "(2分)"，只能回
+            // 「题目内容缺失，无法作答」。用户看到的就是「格式错误」。
+            // 2026-11-30 踩到，连续 6 次请求都这样。
+            //
+            // 所以要判「有没有实质内容」，不能只数字符：
+            // 去掉标点/空白/数字/字母后剩下的汉字，才是真正的题目文字。
+            int han = countHan(text);
+            boolean substantial = han >= MIN_HAN_LEN;
             Log.d(TAG, "FORCE scan: chars=" + text.length()
+                    + " han=" + han
+                    + " substantial=" + substantial
                     + " fast=" + fast
                     + " vision=" + vision
                     + " isExamPage=" + isExamPage(text)
                     + " looksLikeQ=" + looksLikeQuestion(text));
-            if (text.trim().length() >= MIN_TEXT_LEN) {
-                // 有可见文字：直接送。图片题也在这里分流（有选项无题干 → OCR）
+            if (substantial) {
+                // 有实质文字：直接送。图片题也在这里分流（有选项无题干 → OCR）
                 if (isImageQuestion()) {
                     String imgUrl = firstImageUrl();
                     if (!imgUrl.isEmpty()) { handleWithImageUrl(text, imgUrl, true, fast, vision); return; }
@@ -551,8 +576,9 @@ public class ReaderService extends AccessibilityService {
                 handleText(text, true, fast, vision);
                 return;
             }
-            // 文字太少（纯图片页 / Canvas 自绘）：只能截屏 OCR
-            Log.d(TAG, "FORCE scan: too little text, go OCR");
+            // 没实质文字（纯图片页 / Canvas 自绘 / 只暴露了分值标记）：
+            // 截屏走视觉。滚动式页面的题目在像素里，a11y 拿不到。
+            Log.d(TAG, "FORCE scan: no substantial text (han=" + han + "), go OCR/vision");
             handleWithOcr(text, true, fast, vision);
             return;
         }
@@ -664,10 +690,32 @@ public class ReaderService extends AccessibilityService {
         return EXAM_CHROME.matcher(t).find();
     }
 
+    /**
+     * 数汉字个数（只数 CJK 统一表意文字）。
+     *
+     * 为什么不用 length()：滚动式考试页只暴露「单选题(2分)」这种标记，
+     * 字符数 6 够门槛但汉字只有 3 个（单选题），不是题目。
+     * 用汉字数才能区分「有标记」和「有题目」。
+     */
+    private static int countHan(String t) {
+        if (t == null || t.isEmpty()) return 0;
+        int n = 0;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) n++;
+        }
+        return n;
+    }
+
     /** 够不够像一道题：出现选项字母标记，或出现分值/空号/题号特征 */
     private static boolean looksLikeQuestion(String t) {
         if (t == null) return false;
         if (t.length() < 12) return false;
+        // 必须先有实质文字，否则「单选题(2分)」这种纯标记会被判成题目。
+        // 2026-11-30 踩到：滚动式考试页 a11y 只给分值标记，
+        // 这道闸门放行 → 服务端拿 "(2分)" 问模型 → 「题目内容缺失」
+        // → 用户看到「格式错误」。
+        if (countHan(t) < MIN_HAN_LEN) return false;
         // A. / A、 / A) / (A) 这类选项标记
         if (java.util.regex.Pattern.compile("(?m)^\\s*[\\(（]?[A-J][\\.、\\)）]\\s*\\S")
                 .matcher(t).find()) return true;
@@ -966,8 +1014,18 @@ public class ReaderService extends AccessibilityService {
                 // 把区域抽取结果一起上送：服务端靠「有选项无题干」判定这是图片题，
                 // 才能让 OCR 文本接管题干，而不是拿空壳 structured 覆盖掉 OCR。
                 String struct = readStructured();
-                Answer a = askPC(a11yText == null ? "" : a11yText, img,
-                        struct == null ? "" : struct);
+                // 但滚动式页面抽出来的 structured 是垃圾（stem="(2分)"、opts=0）。
+                // 服务端优先用 structured，这份垃圾会盖掉视觉从图里读到的真题干。
+                // 判据同 forceNext：汉字太少就是没抽到东西，宁可不传。
+                String q0 = a11yText == null ? "" : a11yText;
+                boolean thin = countHan(q0) < MIN_HAN_LEN;
+                if (thin) {
+                    Log.d(TAG, "OCR fallback: a11y text too thin (han=" + countHan(q0)
+                            + "), drop structured + question, vision reads the image");
+                    struct = "";
+                    q0 = "";
+                }
+                Answer a = askPC(q0, img, struct == null ? "" : struct);
                 if (a == null) return;
                 // 服务端二次判定为非题目（图片里其实也不是题）：不糊叠层
                 if ("none".equals(a.source)) {
