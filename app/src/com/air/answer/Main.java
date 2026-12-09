@@ -28,6 +28,35 @@ public class Main extends Activity {
     private TextView stat;
     private Button masterBtn;
     private EditText apiKeyEt;
+    private Button captureAuthBtn;
+
+    /** 粗略判断有没有 root（只用于状态显示，不准也不影响功能） */
+    private static boolean hasRootDevice() {
+        String[] paths = {"/system/bin/su", "/system/xbin/su", "/sbin/su"};
+        for (String p : paths) {
+            if (new java.io.File(p).exists()) return true;
+        }
+        return false;
+    }
+
+    /** 授权截图按钮：无 root 设备必须点一次 */
+    private void refreshCaptureBtn() {
+        if (captureAuthBtn == null) return;
+        captureAuthBtn.setText(ScreenCapture.isAuthorized()
+                ? "截图授权：已授权 ✓（点此重新授权）"
+                : "截图授权：未授权（无 root 设备必点）");
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == ScreenCapture.REQUEST_CODE) {
+            ScreenCapture.onActivityResult(this, res, data);
+            refreshCaptureBtn();
+            Bus.publishStatus(ScreenCapture.isAuthorized()
+                    ? "截图已授权，主动识别将整屏发给模型" : "截图授权被取消",
+                    ScreenCapture.isAuthorized() ? "ok" : "err");
+        }
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -230,6 +259,28 @@ public class Main extends Activity {
             }
         });
 
+        // ── 截图授权（无 root 设备的截屏通道）──
+        //
+        // 2026-12-09 air：「识别题目直接走截图发给模型，你还走什么分类」
+        // 无 root 设备靠 MediaProjection 截图，需要先在系统弹窗授权一次。
+        // 授权令牌只存内存，进程重启后要重新点 —— 符合「避嫌避险」。
+        captureAuthBtn = new Button(this);
+        captureAuthBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Intent intent = ScreenCapture.createAuthorizeIntent(Main.this);
+                if (intent == null) {
+                    Bus.publishStatus("这台设备不支持截图授权", "err");
+                    return;
+                }
+                try {
+                    startActivityForResult(intent, ScreenCapture.REQUEST_CODE);
+                } catch (Throwable t) {
+                    Bus.publishStatus("授权弹窗失败：" + t.getMessage(), "err");
+                }
+            }
+        });
+        refreshCaptureBtn();
+
         // ── 总开关：不停服务，只让叠层/截屏不工作 ──
         // 对应音量键 Vol-×2，适合临时收手又不想重开无障碍。
         final Button master = new Button(this);
@@ -295,6 +346,7 @@ public class Main extends Activity {
         root.addView(a11y);
         root.addView(refresh);
         root.addView(shotBtn);
+        root.addView(captureAuthBtn);
         root.addView(master);
         root.addView(treeDump);
         root.addView(shutdown);
@@ -320,6 +372,10 @@ public class Main extends Activity {
         sb.append("总开关：").append(ToggleStore.appOn() ? "开" : "关").append('\n');
         sb.append("叠层：").append(ToggleStore.overlayOn() ? "显示" : "隐藏").append('\n');
         sb.append("截图分辨率：").append(ConfigStore.shotScaleLabel(ConfigStore.shotScale())).append('\n');
+        sb.append("截图通道：").append(hasRootDevice()
+                ? "root（su screencap）"
+                : (ScreenCapture.isAuthorized() ? "无 root（MediaProjection 已授权）"
+                                                : "无 root（未授权，需点上方按钮）")).append('\n');
 
         // ── 无障碍服务是否真的在跑 ──
         //

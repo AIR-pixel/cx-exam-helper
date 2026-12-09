@@ -1198,18 +1198,26 @@ public class ReaderService extends AccessibilityService {
 
     private void handleWithOcr(final String a11yText, final boolean force, final boolean fast,
                                final String vision) {
-        // ── 无 root：拿不到截屏，整条像素链路不可用 ──
+        // ── 截图来源：root 用 su screencap；无 root 用 MediaProjection ──
         //
-        // 主动识别（force）默认走「整屏截图交给模型」，但那要 `su -c screencap`。
-        // 没 root 的机器上 su 不存在 → captureScreenBase64() 返回 null，
-        // 浮层只会显示「截屏失败（需 root）」，功能等于没有。
+        // 2026-12-09 air：「现在识别题目我都说了直接走截图发给模型，
+        // 你还走什么分类」「靠什么判断的没有题目，我都主动识别了」
         //
-        // 所以这里改走文本路径：把 a11y 读到的整屏文本当题目送出去。
-        // 图片题（题干在像素里）无 root 下确实答不出 —— 那部分不做 MediaProjection，
-        // 由模型靠读到的选项硬猜，猜不出就猜不出。
-        if (!hasRoot()) {
-            Log.d(TAG, "no root: OCR path unavailable, fallback to a11y text"
-                    + " (force=" + force + ")");
+        // 原来无 root 直接转 handleText 纯文本 —— a11y 读不到图片题题干，
+        // 模型收到空内容就回「这一屏没有题目」。用户主动点了识别，
+        // 却得到「没有题目」，完全违背预期。
+        //
+        // 现在：无 root 也截图。用户先授权一次 MediaProjection，之后
+        // 主动识别就整屏截图发模型，跟 root 版行为一致。没有授权才退回
+        // 纯文本（并明确提示用户去授权）。
+        final boolean hasRoot = hasRoot();
+        final boolean canCapture = hasRoot || ScreenCapture.isAuthorized();
+        if (!canCapture) {
+            Log.w(TAG, "no screenshot channel (no root, no MediaProjection grant)");
+            if (force) {
+                Bus.publishStatus("未授权截图：请打开配置页点「授权截图」，"
+                        + "或直接听模型读屏文本", "err");
+            }
             handleText(a11yText, force, fast, vision);
             return;
         }
@@ -1284,7 +1292,8 @@ public class ReaderService extends AccessibilityService {
                 }
                 String img;
                 try {
-                    img = captureScreenBase64();
+                    // 无 root 走 MediaProjection；root 走 su screencap
+                    img = hasRoot ? captureScreenBase64() : ScreenCapture.captureBase64();
                 } finally {
                     // 无论截图成功与否都要把叠层放回去
                     if (wasShown) {
@@ -1300,8 +1309,9 @@ public class ReaderService extends AccessibilityService {
                     }
                 }
                 if (img == null || img.isEmpty()) {
-                    Log.w(TAG, "OCR fallback: screencap failed");
-                    Bus.publishStatus("截图失败（需要 root）", "error");
+                    Log.w(TAG, "OCR fallback: screenshot failed");
+                    Bus.publishStatus(hasRoot ? "截图失败，请重试"
+                            : "截图失败：请打开配置页重新授权截图", "error");
                     return;
                 }
                 Log.d(TAG, "OCR fallback: sending " + (img.length() / 1024) + "KB image");
@@ -1550,24 +1560,24 @@ public class ReaderService extends AccessibilityService {
                 VISION_TLS.set(vision);
                 Answer a = askPC(q, null, structured);
                 if (a == null) return;
-                // 服务端判定为非题目（题干清洗后只剩页面装饰）：不糊叠层、不占去重位
+                // 服务端/模型判定为非题目：
+                //
+                // 2026-12-09 air：「我都主动识别了，你还在说什么没有题目」
+                //
+                // force（用户主动点识别）时**不再吞掉结果** —— 用户明确
+                // 要看这一屏模型给出什么，哪怕模型说「这不是题目」，
+                // 也比本地判断后显示「没有题目」更诚实。
+                // 只有自动轮询（!force）才静默跳过，避免过渡页闪烁。
                 if ("none".equals(a.source)) {
-                    Log.d(TAG, "server says not a question, drop (kept last=" + lastScreenHash + ")");
-                    // force 时把答案区清掉。
-                    //
-                    // 为什么：用户按 Vol+ 明确要求「读这一屏」，服务端判定
-                    // 这里没题目 —— 那么浮层上还挂着上一题的答案就是误导
-                    // （实测：换到桌面后按 Vol+，浮层还显示上一题的答案，
-                    // 看起来像"这题答案是它"）。主动识别就该给出这一屏的真实结果。
-                    //
-                    // 非 force（自动轮询）不清：轮询会在题目页和过渡页之间
-                    // 反复跳，清来清去会让浮层闪。
-                    if (force) {
+                    Log.d(TAG, "source=none force=" + force + " (kept last=" + lastScreenHash + ")");
+                    if (!force) {
+                        Bus.publishStatus("这一屏没有读到内容", "off");
+                    } else {
+                        // 主动识别：把模型原文照实显示，不再用本地文案覆盖
                         lastScreenHash = "";
-                        Bus.publishV2("", "", "none", "", 0);
+                        Bus.publishV2("", a.text == null ? "模型未识别到题目内容" : a.text,
+                                "error", "", 0);
                     }
-                    Bus.publishStatus(a.text == null || a.text.isEmpty()
-                            ? "未识别到内容" : a.text, "off");
                     return;
                 }
                 // 去重键优先用 stableKey（题干+选项哈希，滚动不变），
