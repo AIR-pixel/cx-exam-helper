@@ -210,11 +210,25 @@ async function routeChat(messages, opts = {}) {
   //
   // reasoning_effort 走 low（wire 上是 light）：该模型默认 high，会先吐
   // 一大段 reasoning_content，答题场景纯浪费 token 和时间。
+  //
+  // ── 快档（fast）在这里是换模型，不是加参数 ──
+  //
+  // 原来 fast 只对 qoder 有意义（换 mmodel + reasoningEffort:minimal）。
+  // 走 trae / workbuddy 时 fast 什么都不做 —— 这两个通道的模型默认就
+  // 不思考，实测 fast=True 6715ms vs fast=False 6589ms，完全无差异。
+  // 也就是说手机上那个「快」按钮在默认配置下是空操作。
+  //
+  // 改成 fast 时换 trae 目录里更快的模型。实测（同一张试卷图，720/q60）：
+  //   deepseek-v4.1-flash  5321ms   ← 默认档
+  //   glm-5.3-flash        4945ms   ← 快档，省 0.4s
+  // 差距不大但真实存在；`TRAE_FAST_MODEL` 可覆盖。
   const tr = traeAvailable(process.env.TRAE_REGION || 'cn');
   if (tr.ok) {
     try {
       const out = await traeChat(messages, {
-        model: process.env.TRAE_MODEL || 'deepseek-v4.1-flash',
+        model: opts.fast
+          ? (process.env.TRAE_FAST_MODEL || 'glm-5.3-flash')
+          : (process.env.TRAE_MODEL || 'deepseek-v4.1-flash'),
         region: process.env.TRAE_REGION || 'cn',
         images: opts.images,
         isReasoning: false,
@@ -257,7 +271,9 @@ async function routeChat(messages, opts = {}) {
   if (wb.ok) {
     try {
       const out = await workbuddyChat(messages, {
-        model: process.env.WORKBUDDY_MODEL || 'deepseek-v4.1-flash',
+        model: opts.fast
+          ? (process.env.WORKBUDDY_FAST_MODEL || 'glm-5.3-flash')
+          : (process.env.WORKBUDDY_MODEL || 'deepseek-v4.1-flash'),
         region: process.env.WORKBUDDY_REGION || 'global',
         images: opts.images,
         isReasoning: false,

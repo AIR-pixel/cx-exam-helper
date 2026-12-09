@@ -304,6 +304,14 @@ public class VolKeyModule implements IXposedHookLoadPackage {
             return;
         }
 
+        // 同一个物理按键的 UP 可能被两个 hook 各回调一次（见 onVolDown 里
+        // 2026-12-09 的详细日志：tap #1 和 tap #2 只隔 7ms）。
+        // Vol+ 目前实测只记一次（它在 interceptKeyBeforeQueueing 就 return，
+        // 不等窗口，两个 hook 只有一个会走到），但按同样的理由加上去重 ——
+        // 哪天 hook 顺序变了也不会静默出错。
+        if (downTime == lastVolUpUpTime) return;
+        lastVolUpUpTime = downTime;
+
         if (now - lastFireUp < COOLDOWN_MS) return;
 
         volUpTapCount++;
@@ -457,6 +465,12 @@ public class VolKeyModule implements IXposedHookLoadPackage {
     private static long lastFireUp = 0;
     private static int volUpSavedVolume = -1;
 
+    /**
+     * 上一次处理过的 Vol+ UP 的 downTime。
+     * 去重用，理由同 lastVolDownUpTime。
+     */
+    private static long lastVolUpUpTime = -1;
+
     private static void cancelUpTapDispatch() {
         if (upTapDispatch != null) {
             removeCallbacks(upTapDispatch);
@@ -531,6 +545,30 @@ public class VolKeyModule implements IXposedHookLoadPackage {
 
         if (action != KeyEvent.ACTION_UP) return;
 
+        // ── 同一个物理按键的 UP 被两个 hook 各处理一遍 ──
+        //
+        // 2026-12-09 air：「我双击音量下键悬浮窗关闭了，但是再次双击咋也没出现啊，
+        // 我进软件直接说总开关关了」
+        //
+        // 实测日志（真机）：
+        //   20:28:50.198  Vol- tap #1
+        //   20:28:50.205  Vol- tap #2   ← 只隔 7ms
+        //   20:28:50.434  Vol- tap #3
+        //   20:28:50.435  Vol- x3 -> toggle app   ← 判成三击，总开关被关
+        //
+        // 物理按键不可能 7ms 按两次。根因：`interceptKeyBeforeQueueing` 和
+        // `interceptKeyBeforeDispatching` 两个 hook 都在，同一个 KeyEvent 的
+        // ACTION_UP 被两边各调一次 `onVolDown`，计数 +2。
+        //
+        // 所以用户想双击（2 次物理按键 = 4 次 UP 回调）实际计到 4，
+        // 第三下就到 3 了 → 三击 → 总开关被关。之后再怎么双击，
+        // 总开关关着，浮层当然不会出现。
+        //
+        // 修法：KeyEvent.getDownTime() 是这次按压开始的时刻，同一次物理
+        // 按键的两个 UP 回调 downTime 相同。用它去重。
+        if (downTime == lastVolDownUpTime) return;
+        lastVolDownUpTime = downTime;
+
         boolean longFired = volDownLongFired;
         volDownHeld = false;
         volDownHoldGen++;          // 作废还没跑的长按定时器
@@ -581,6 +619,15 @@ public class VolKeyModule implements IXposedHookLoadPackage {
     /** Vol- 短按计数器：1=单击 2=双击 3=三击 */
     private static int volDownTapCount = 0;
     private static Runnable tapDispatch = null;
+
+    /**
+     * 上一次处理过的 Vol- UP 的 downTime。
+     *
+     * 用来去重：两个 hook（interceptKeyBeforeQueueing / BeforeDispatching）
+     * 会把同一个物理按键的 UP 回调两次，不去重会让 tapCount +2，
+     * 双击变三击。见 onVolDown 里 2026-12-09 的注释。
+     */
+    private static long lastVolDownUpTime = -1;
 
     private static void cancelTapDispatch() {
         if (tapDispatch != null) {
