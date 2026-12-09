@@ -173,7 +173,27 @@ final class DirectSolver {
         String url = base.endsWith("/chat/completions")
                 ? base
                 : base + "/chat/completions";
-        String key = ConfigStore.apiKeyRaw();
+
+        // ── key 必须清掉所有不可见字符 ──
+        //
+        // 2026-12-09 air：「我这边的401后面还有 missing authentication header，
+        // 我的api key是正确的，模型也是免费的模型」
+        //
+        // 「missing authentication header」= 请求里**根本没有 Authorization 头**，
+        // 不是 key 值不对。而代码里明明设了。
+        //
+        // 根因：HttpURLConnection 在写请求头时，只要值里有一个非 ASCII 字符
+        // 或者换行/回车，整个头会被静默丢弃（不抛异常、不告警）。
+        // 用户在手机上粘贴 key 时很容易带上：
+        //   · 末尾换行（复制多行文本）
+        //   · 前后空格
+        //   · 从网页复制的零宽字符（U+200B / U+FEFF BOM）
+        // 这些都会让 `Authorization: Bearer sk-or-...` 这整个头消失，
+        // 服务端看到的就是「没有认证头」。
+        //
+        // 所以这里做一次彻底清洗：只保留可见 ASCII（0x21-0x7E）。
+        // sk- 开头的 key 本来就是 ASCII，清洗不会伤到正常值。
+        String key = sanitizeHeader(ConfigStore.apiKeyRaw());
         if (key.isEmpty()) throw new HttpError(0, "未配置 API Key");
 
         JSONObject body = new JSONObject();
@@ -295,6 +315,26 @@ final class DirectSolver {
             hint = "这是单选题。只输出 JSON：{\"index\":<0基选项序号>}";
         }
         sys.append(hint).append('\n');
+        // ── 让模型回传选项原文 ──
+        //
+        // 2026-12-09 air：「如果不输出选项内容，不好判断是否是这一题啊」
+        //
+        // 无 root 时 a11y 经常只读到题干、读不到选项文本。原来这种时候
+        // 浮层只显示一个光秃秃的字母（"B"），用户没法确认模型答的是不是
+        // 眼前这道题 —— 屏幕上可能是另一道题，也可能已经翻页了。
+        //
+        // 现在要求模型把选中项的原文一起回传：
+        //   {"index":1,"option":"第二次握手由服务端发送 SYN 报文"}
+        // 浮层显示 "B 第二次握手由服务端发送 SYN 报文"，用户一眼能对上。
+        //
+        // 这个字段是可选的：模型不回就退回只显示字母，不会因此报错。
+        if ("single".equals(q.type) || "multi".equals(q.type) || "judge".equals(q.type)) {
+            sys.append("**必须在 JSON 里带上选中项的原文**：\n")
+               .append("  单选/判断：{\"index\":N,\"option\":\"该项原文\"}\n")
+               .append("  多选：{\"indices\":[N,M],\"options\":[\"第N项原文\",\"第M项原文\"]}\n")
+               .append("原文照抄你看到的选项文字，不要改写、不要带 \"A.\" 前缀。\n")
+               .append("如果选项文字你看不到（只看到图标或图片），option 给空字符串。\n");
+        }
         if ("single".equals(q.type) || "multi".equals(q.type)) {
             sys.append("注意：如果按题干语义正确答案明显不止一个（如「包括哪些」「正确的有」），")
                .append("请改输出 {\"indices\":[序号,...]}；只有一个答案时输出 {\"index\":序号}。\n");
@@ -329,6 +369,28 @@ final class DirectSolver {
         }
         messages.put(um);
         return messages;
+    }
+
+    /**
+     * 把 HTTP 头里用的字符串清洗成纯可见 ASCII。
+     *
+     * 为什么必须做：HttpURLConnection 写请求头时，只要值里有非 ASCII 字符
+     * 或换行/回车，**整个头会被静默丢弃** —— 不抛异常、不打日志。
+     * 用户从网页/聊天软件复制 API Key 时经常带上零宽字符（U+200B）、
+     * BOM（U+FEFF）、全角空格、末尾换行，结果 `Authorization` 头凭空消失，
+     * 服务端报「missing authentication header」，用户以为 key 错了。
+     *
+     * 保留 0x21-0x7E（可见 ASCII），其余全部丢弃。
+     * sk- 开头的 key 本来就是可见 ASCII，清洗不会伤到正常值。
+     */
+    private static String sanitizeHeader(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x21 && c <= 0x7E) sb.append(c);
+        }
+        return sb.toString();
     }
 
     /** base64 裸串 → data URI；data:/http(s) 原样返回 */
@@ -521,9 +583,18 @@ final class DirectSolver {
                     boolean multi = "multi".equals(q.type) || nums.size() > 1;
                     if (multi && nums.size() > 1) {
                         r.type = "multi";
-                        r.text = renderIndices(nums, q);
+                        // 模型回传的选项原文优先于 a11y 读到的（后者常常是空的）
+                        java.util.List<String> mo = new java.util.ArrayList<>();
+                        JSONArray oa = j.optJSONArray("options");
+                        if (oa != null) {
+                            for (int i = 0; i < oa.length(); i++) {
+                                mo.add(oa.optString(i, "").trim());
+                            }
+                        }
+                        r.text = renderIndices(nums, q, mo);
                     } else {
-                        r.text = renderIndex(nums.get(0), q);
+                        String one = j.optString("option", "").trim();
+                        r.text = renderIndex(nums.get(0), q, one);
                     }
                     return;
                 }
@@ -600,39 +671,65 @@ final class DirectSolver {
      * 「（选项未读全，请核对）」—— 那是给开发调试看的提示，
      * 用户看到只会困惑：屏幕上明明有 4 个选项，为什么说没读全？
      *
-     * 现在：选项文本为空就只显示字母。答案本身（选哪个）仍然是对的，
-     * 用户自己对着屏幕上的 A/B/C/D 就能对上。
+     * ── 现在：优先用模型回传的选项原文 ──
+     *
+     * 2026-12-09 air：「如果不输出选项内容，不好判断是否是这一题啊」
+     *
+     * 只给字母确实没法核对。所以 prompt 里要求模型把选中项的原文一起
+     * 回传（`{"index":1,"option":"..."}`），这里按优先级取值：
+     *
+     *   1. a11y 读到的选项文本（最可信，是屏幕上的原始文字）
+     *   2. 模型回传的 option（a11y 读不到时的替补）
+     *   3. 只有字母（两者都没有 —— 至少告诉用户选第几个）
      */
-    private static String renderIndex(int i, Q q) {
+    private static String renderIndex(int i, Q q, String modelOption) {
         if (i < 0 || i >= 26) return "选项没读全，请滚动让选项都露出来后重按";
         String L = (i < q.options.size() && !q.options.get(i)[0].isEmpty())
                 ? q.options.get(i)[0] : String.valueOf((char) (65 + i));
+        // 1. a11y 读到的
         if (i < q.options.size()) {
             String txt = q.options.get(i)[1];
-            // 文本为空/纯空白就只给字母，不拼提示语
-            if (txt == null || txt.trim().isEmpty()) return L;
-            return L + " " + txt;
+            if (txt != null && !txt.trim().isEmpty()) return L + " " + txt.trim();
         }
-        // 下标超出读到的选项数：说明模型给出了一个我们没读到的选项。
-        // 这时字母仍然是对的（模型按图上 A/B/C/D 顺序数的），直接给字母。
+        // 2. 模型回传的
+        if (modelOption != null && !modelOption.trim().isEmpty()) {
+            return L + " " + modelOption.trim();
+        }
+        // 3. 只有字母
         return L;
     }
 
-    private static String renderIndices(java.util.List<Integer> idx, Q q) {
+    private static String renderIndices(java.util.List<Integer> idx, Q q,
+                                        java.util.List<String> modelOptions) {
         StringBuilder sb = new StringBuilder();
+        int k = 0;
         for (int i : idx) {
-            if (i < 0 || i >= 26) continue;
+            if (i < 0 || i >= 26) { k++; continue; }
             String L = (i < q.options.size() && !q.options.get(i)[0].isEmpty())
                     ? q.options.get(i)[0] : String.valueOf((char) (65 + i));
             String txt = "";
+            // 1. a11y 读到的
             if (i < q.options.size()) {
                 String t = q.options.get(i)[1];
-                if (t != null && !t.trim().isEmpty()) txt = " " + t;
+                if (t != null && !t.trim().isEmpty()) txt = " " + t.trim();
+            }
+            // 2. 模型回传的（按下标对齐 —— 模型给的 options 数组和 indices 同序）
+            if (txt.isEmpty() && modelOptions != null && k < modelOptions.size()) {
+                String t = modelOptions.get(k);
+                if (t != null && !t.trim().isEmpty()) txt = " " + t.trim();
             }
             if (sb.length() > 0) sb.append(" ; ");
             sb.append(L).append(txt);
+            k++;
         }
         return sb.toString();
+    }
+
+    /** 兼容旧调用：没有模型原文时传 null */
+    private static String renderIndex(int i, Q q) { return renderIndex(i, q, null); }
+
+    private static String renderIndices(java.util.List<Integer> idx, Q q) {
+        return renderIndices(idx, q, null);
     }
 
     /**
