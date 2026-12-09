@@ -487,6 +487,41 @@ function screenCachePut(key, body) {
 }
 
 /**
+ * 给一次模型调用包一层「请求级剩余预算」硬超时。
+ *
+ * review 2026-11-30（S3）：原来每层都用 ANSWER_VL_TIMEOUT_MS（90s），
+ * 而一次按键最多串行 6 次视觉调用：
+ *   vision-multi → 重试 → vision-first → 重试 → solve 里 engineQoderVision
+ *   → callEngine 的二次重试
+ * 最坏 90 × 6 = 540s，而手机端 90s 就超时断开了 —— 服务端还在跑、
+ * 还在烧图 token，用户那边早就显示「连接失败」。
+ *
+ * Promise.race 而不是改引擎签名：engineQoder* 内部的 qoderChat 自己有
+ * 90s 超时，改签名要一路传 signal 下去（且 exchangeJobToken 那个 fetch
+ * 根本不接受 signal，见 S15）。外层 race 是最小且可靠的兜底：
+ * 预算用完就放弃等待，直接抛错让上层继续走兜底。
+ *
+ * @param {Promise} p        要等的 Promise
+ * @param {number}  budgetMs 剩余预算；<=0 表示预算已耗尽
+ * @param {string}  label    日志用的调用名
+ */
+function withBudget(p, budgetMs, label) {
+  if (budgetMs <= 0) {
+    // 预算已耗尽：不发起等待，避免「已经放弃的请求继续烧 token」
+    return Promise.reject(new Error(`${label} 超出请求总预算，已跳过`));
+  }
+  return Promise.race([
+    p,
+    new Promise((_, rej) => {
+      const t = setTimeout(() => rej(new Error(`${label} 超出请求总预算（${budgetMs}ms）`)),
+        budgetMs);
+      // 不让这个定时器把进程吊住
+      if (typeof t.unref === 'function') t.unref();
+    }),
+  ]);
+}
+
+/**
  * 判断渲染结果是不是「占位垃圾」。
  *
  * 2026-11-30 真机踩到：桌面截图 force 识别，模型（被 force 强制继续后）
@@ -1708,6 +1743,19 @@ const server = http.createServer(async (req, res) => {
       } catch { text = body; }
       const t0 = Date.now();
 
+      // 请求级总预算。
+      //
+      // review 2026-11-30（S3）：手机端 readTimeout 是 90s（视觉）/45s（普通），
+      // 服务端必须在这个时间内给出答复。超过就是白烧 token —— 用户那边
+      // 早就显示「连接失败」了。
+      //
+      // 预算按请求类型分：视觉要 5~11s/次，留 75s 够跑「多题 + 单题 + 重试」；
+      // 纯文本路径更快，给 40s。
+      const totalBudgetMs = Number(process.env.ANSWER_REQUEST_BUDGET_MS
+        || (image ? 75000 : 40000));
+      /** 剩余预算（ms）。每次调模型前重新读。 */
+      const remain = () => totalBudgetMs - (Date.now() - t0);
+
       // 收集各条路径的失败原因。
       //
       // review 2026-11-30（S4）：三层兜底（vision-multi → vision-first → OCR）
@@ -1782,12 +1830,14 @@ const server = http.createServer(async (req, res) => {
           console.log(`[vision-multi] 整屏找全部题目 model=${fast
             ? (process.env.QODER_FAST_MODEL || 'mmodel')
             : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel')} fast=${fast}`);
-          let mraw = await engineQoderVisionMulti(image, fast);
+          let mraw = await withBudget(
+            engineQoderVisionMulti(image, fast), remain(), 'vision-multi');
           let m = parseVisionMulti(mraw);
           // 解析失败重试一次，理由同单题模式
-          if (!m.ok && !m.notQuestion) {
+          if (!m.ok && !m.notQuestion && remain() > 0) {
             console.warn(`[vision-multi] 第一次解析失败（${m.reason}），重试一次`);
-            mraw = await engineQoderVisionMulti(image, fast);
+            mraw = await withBudget(
+              engineQoderVisionMulti(image, fast), remain(), 'vision-multi 重试');
             m = parseVisionMulti(mraw);
           }
 
@@ -1934,7 +1984,8 @@ const server = http.createServer(async (req, res) => {
           console.log(`[vision-first] 整屏交给模型 model=${fast
             ? (process.env.QODER_FAST_MODEL || 'mmodel')
             : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel')} fast=${fast}`);
-          let vraw = await engineQoderVisionFull(image, fast);
+          let vraw = await withBudget(
+            engineQoderVisionFull(image, fast), remain(), 'vision-first');
           let v = parseVisionFull(vraw);
 
           // 解析失败重试一次。
@@ -1946,9 +1997,10 @@ const server = http.createServer(async (req, res) => {
           //
           // 但「不像题目页」不重试 —— 那是明确的否定结论，同一张图重看一次
           // 还是同样的结论，白花 5s。
-          if (!v.ok && !v.notQuestion) {
+          if (!v.ok && !v.notQuestion && remain() > 0) {
             console.warn(`[vision-first] 第一次解析失败（${v.reason}），重试一次`);
-            vraw = await engineQoderVisionFull(image, fast);
+            vraw = await withBudget(
+              engineQoderVisionFull(image, fast), remain(), 'vision-first 重试');
             v = parseVisionFull(vraw);
           }
           if (v.ok) {
@@ -2090,7 +2142,11 @@ const server = http.createServer(async (req, res) => {
         }
       }
       // 原图同时留给视觉模型：OCR 读不出题干时直接让模型看图
-      const r = await solve(text, structured, ocrText, force, image || '', ocrBoxes, fast);
+      // solve 内部还可能调 engineQoderVision + callEngine 重试，同样要受预算约束。
+      const r = await withBudget(
+        solve(text, structured, ocrText, force, image || '', ocrBoxes, fast),
+        Math.max(remain(), 3000),   // 至少给 3s，让它有机会走完缓存/纯文本快路径
+        'solve');
       const from = req.socket.remoteAddress || '-';
       console.log(`[answer] ${Date.now() - t0}ms source=${r.source} type=${r.question?.type || '-'}`
         + ` force=${force} fast=${fast} from=${from}`

@@ -9,6 +9,21 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
+    <!--
+      review 2026-11-30（C20）：ToggleReceiver 是 exported=true，只靠一个
+      硬编码字符串 "cx-helper-2026-toggle" 保护。任何 app 装了就能反编译出
+      这个串，然后发广播替你切总开关、触发截图上送（截图里可能有你的答题内容）。
+
+      加签名级自定义权限：只有用同一个签名证书编译的 app 能发。
+      protectionLevel=signature，第三方 app 即使知道 action 和 secret
+      也发不进来（Permission Denial）。
+      保留 secret 检查作为第二层 —— 防止同签名的其他 app 误触发。
+    -->
+    <permission android:name="com.air.mpprobe.TOGGLE_PERM"
+                android:protectionLevel="signature"
+                android:label="答案助手开关控制"/>
+    <uses-permission android:name="com.air.mpprobe.TOGGLE_PERM"/>
+
     <application android:label="答案助手" android:allowBackup="false"
                  android:usesCleartextTraffic="true">
 
@@ -28,7 +43,8 @@
                  android:foregroundServiceType="specialUse"/>
 
         <!-- Xposed 模块（system_server）双击音量键发来的开关切换指令 -->
-        <receiver android:name=".ToggleReceiver" android:exported="true">
+        <receiver android:name=".ToggleReceiver" android:exported="true"
+                  android:permission="com.air.mpprobe.TOGGLE_PERM">
             <intent-filter>
                 <action android:name="com.air.mpprobe.TOGGLE"/>
             </intent-filter>

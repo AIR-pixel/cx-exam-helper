@@ -70,9 +70,50 @@ public class VolKeyModule implements IXposedHookLoadPackage {
      * 30ms 的窗口挡不住，放宽到 200ms 又会把真实连按（人手最快约 100ms）吞掉。
      * downTime 是事件自带的，同一次按下必然相同，是唯一可靠标识。
      */
-    private static long lastDownTime = 0;
-    /** UP 事件的 downTime 去重（与 lastDownTime 分开，两者 downTime 相同但 action 不同） */
-    private static long lastUpDownTime = 0;
+    /**
+     * 最近见过的 (action, downTime) 环形集合，用于跨 hook 去重。
+     *
+     * review 2026-11-30（C10）：原来用单槽 lastDownTime / lastUpDownTime，
+     * 两个 hook（interceptKeyBeforeQueueing 与 interceptKeyBeforeDispatching）
+     * 相隔约 140ms、跑在不同线程，共用单槽会互相覆盖：
+     *   Vol- 按下 → Q-DOWN(t1) 记下 t1
+     *   期间 Vol+ 的 Q-DOWN(t2) 覆盖成 t2
+     *   Vol- 的 D-DOWN(t1) 迟到 → t1 != t2 → 算两次 → 单击变双击
+     *
+     * 环形集合 + synchronized：DOWN/UP 各一个槽组，容量 8 足够
+     * （一次按压只产生 2 个 hook × 2 个 action，8 个槽覆盖连续 2 次按压）。
+     */
+    private static final int SEEN_SIZE = 8;
+    private static final long[] seenDown = new long[SEEN_SIZE];
+    private static final long[] seenUp = new long[SEEN_SIZE];
+    private static int seenDownIdx = 0;
+    private static int seenUpIdx = 0;
+    private static final Object seenLock = new Object();
+
+    /**
+     * 记录并判断是否已见过。
+     *
+     * @return true = 第一次见到，要继续处理；false = 重复，调用方应丢弃
+     */
+    private static boolean markSeen(int action, long downTime) {
+        if (action == KeyEvent.ACTION_DOWN) {
+            synchronized (seenLock) {
+                for (long t : seenDown) if (t == downTime) return false;
+                seenDown[seenDownIdx] = downTime;
+                seenDownIdx = (seenDownIdx + 1) % SEEN_SIZE;
+            }
+            return true;
+        }
+        if (action == KeyEvent.ACTION_UP) {
+            synchronized (seenLock) {
+                for (long t : seenUp) if (t == downTime) return false;
+                seenUp[seenUpIdx] = downTime;
+                seenUpIdx = (seenUpIdx + 1) % SEEN_SIZE;
+            }
+            return true;
+        }
+        return true;   // 其它 action 不去重
+    }
 
     // ───────────────────── 长按状态（Vol- 专用） ─────────────────────
 
@@ -192,16 +233,15 @@ public class VolKeyModule implements IXposedHookLoadPackage {
         //    靠时间窗口去重完全挡不住，只能靠事件自带的 downTime。
         //    注意：DOWN 和 UP 的 downTime 相同（同一次按压），所以去重只在
         //    同 action 内生效，否则 UP 会被当成重复的 DOWN 丢掉。
-        if (action == KeyEvent.ACTION_DOWN) {
-            if (downTime == lastDownTime) return;
-            lastDownTime = downTime;
-        } else if (action == KeyEvent.ACTION_UP) {
-            // UP 也必须去重，否则一次物理松手会被两个 hook 各算一次 tap，
-            // 单击立刻变成双击（实测 tap #1 与 #2 相隔 3ms、线程不同）。
-            // DOWN 和 UP 的 downTime 相同（同一次按压），所以不能共用 lastDownTime。
-            if (downTime == lastUpDownTime) return;
-            lastUpDownTime = downTime;
-        }
+        //
+        // review 2026-11-30（C10）：原来是单槽（lastDownTime），
+        // 两个 hook 跑在不同线程且不 volatile：
+        //   Vol- 按下 → Q-DOWN(t1) 记下 t1
+        //   期间来一个 Vol+ 的 Q-DOWN(t2) → 槽位被覆盖成 t2
+        //   Vol- 的 D-DOWN(t1) 迟到 → t1 != t2 → 同一次物理按下被算两次
+        //   → 单击变双击，浮层自己开关一次
+        // 改成最近 8 个 downTime 的环形集合，两个 hook 用 synchronized 入口。
+        if (!markSeen(action, downTime)) return;
 
         // Vol+ 双击 → 快速识别（无思考档）；其余情况放行。
         if (code == KeyEvent.KEYCODE_VOLUME_DOWN) {
@@ -621,6 +661,11 @@ public class VolKeyModule implements IXposedHookLoadPackage {
             i.putExtra("secret", SECRET);
             i.putExtra("which", which);
             i.addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
+            // ToggleReceiver 上挂了签名级权限 com.air.mpprobe.TOGGLE_PERM
+            // （review 2026-11-30 C20）。这里不需要声明持有该权限：
+            // AOSP 的 ActivityManagerService.checkComponentPermission 对
+            // uid 0 / Process.SYSTEM_UID(1000) 直接返回 GRANTED，
+            // system_server 永远能发出去 —— 被拦住的是第三方 app。
             ctx.sendBroadcast(i);
             XposedBridge.log(TAG + " broadcast sent: " + which);
         } catch (Throwable t) {

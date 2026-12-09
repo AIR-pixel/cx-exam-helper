@@ -99,9 +99,37 @@ public class ReaderService extends AccessibilityService {
             "^\\s*(?:第\\s*\\d{1,3}\\s*题|\\d{1,3}\\s*[.、．)）])|[(（]\\s*\\d+(?:\\.\\d+)?\\s*分\\s*[)）]");
 
     private final Handler h = new Handler(Looper.getMainLooper());
-    private Runnable pending;
-    private String lastScreenHash = "";
-    private volatile boolean inFlight = false;
+    /**
+     * 待执行的延迟扫描任务。
+     *
+     * review 2026-11-30（C8/C9）：pending / scanGen / lastScanStartAt 这三个
+     * 字段被两个线程访问 —— scheduleScan 在主线程（a11y 事件、pollTick）和
+     * worker 线程（请求 finally 里的 flushDeferredScan）都会被调。
+     * 非 volatile 时：
+     *   · worker 写 lastScanStartAt，主线程读 → 读到过期值 → 节流判断失效
+     *   · 两个线程同时 scanGen++ → 拿到同一个值 → 本该作废的旧重试链继续跑
+     *   · pending 读到 null → 旧的延迟扫描没被取消 → 多链并发
+     * 全部加上 volatile；scanGen 的自增改用 AtomicInteger（++ 不是原子操作）。
+     */
+    private volatile Runnable pending;
+    /**
+     * 上一次作答结果的稳定键（题干+选项哈希）。
+     *
+     * worker 线程写（handle* 的 finally 附近）、主线程读（handleWithOcr /
+     * handleWithImageUrl 的去重判断）。非 volatile 时主线程读到过期值 →
+     * 「同一屏不重复截图」误判成「不同屏」→ 每 2.5s 重截一次并闪屏；
+     * 或反过来读到空 → 同一题反复上送，白烧额度。
+     */
+    private volatile String lastScreenHash = "";
+    /**
+     * 请求进行中标记。
+     *
+     * 用 AtomicBoolean 而不是 volatile boolean：四个入口都是
+     * 「先查再置」的模式，volatile 只保证可见性、不保证 check-then-set 原子性。
+     * 见 tryAcquireInFlight()。
+     */
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     /**
      * inFlight 的起始时刻，用于超时自愈。
      *
@@ -116,13 +144,22 @@ public class ReaderService extends AccessibilityService {
     private static final long IN_FLIGHT_TIMEOUT_MS = 90000;
     /** 上一次打日志时的整屏文本，用来压掉滚动/倒计时造成的重复日志 */
     private String lastLoggedText = "";
-    /** 扫描链代次：每次 scheduleScan 递增，旧链的下一跳发现代数变了就退出 */
-    private int scanGen = 0;
+    /**
+     * 扫描链代次：每次 scheduleScan 递增，旧链的下一跳发现代数变了就退出。
+     *
+     * 用 AtomicInteger 而不是 int：scheduleScan 会在主线程和 worker 线程
+     * （flushDeferredScan）同时被调，`scanGen++` 是「读-改-写」三步，
+     * 非原子 —— 两个线程可能拿到同一个新值，本该作废的旧链就不会自杀，
+     * 日志里会看到 attempt#3/#1 交错。
+     */
+    private final java.util.concurrent.atomic.AtomicInteger scanGen =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     /** 请求在飞时被丢弃的扫描请求；请求结束后补跑，避免慢响应吞掉下一题 */
     private volatile boolean deferredScan = false;
     /** 周期性兜底扫描（图片题不产生 a11y 事件，只能靠轮询） */
-    private boolean pollRunning = false;
-    private Runnable pollTick;
+    /** pollRunning / pollTick 跨线程可见（worker 线程的 finally 会调 flushDeferredScan） */
+    private volatile boolean pollRunning = false;
+    private volatile Runnable pollTick;
     /** 轮询间隔：够短能跟上翻页，够长不烧电 */
     private static final long POLL_MS = 2500;
     /**
@@ -136,9 +173,9 @@ public class ReaderService extends AccessibilityService {
     private int pollMissCount = 0;
     private static final int POLL_MAX_MISS = 3;
     /** 上一次做 OCR 时的 a11y 文本，用于同一屏去重（避免反复 hide/show 闪屏） */
-    private String lastOcrA11yText = "";
+    private volatile String lastOcrA11yText = "";
     /** 上一次成功作答的图片 URL；用于发送前拦截同一张图的重复请求 */
-    private String lastImageUrl = "";
+    private volatile String lastImageUrl = "";
     /**
      * lastImageUrl 的作答时刻。
      *
@@ -147,7 +184,7 @@ public class ReaderService extends AccessibilityService {
      * lastScreenHash 非空，切到图片题时即使 URL 是新的也可能被误挡。
      * 改成只认自己的时间戳，10 秒内的同 URL 才算重复。
      */
-    private long lastImageUrlAt = 0;
+    private volatile long lastImageUrlAt = 0;
     /** 同一张图多少毫秒内允许跳过（超过就允许重试，防误锁） */
     private static final long IMAGE_URL_TTL_MS = 10000;
 
@@ -181,6 +218,22 @@ public class ReaderService extends AccessibilityService {
     public static void hideOverlayNow() {
         AnswerOverlay o = sOverlay;
         if (o != null) o.hide();
+    }
+
+    /**
+     * 配置页用：离开配置页时把叠层恢复回来。
+     *
+     * review 2026-11-30（C13）：onResume 里 hideOverlayNow() 把窗口从
+     * WindowManager 摘掉了，Bus 的 suppress 标志只拦「新的 show」，
+     * 不会把已撤掉的窗口变回来 —— 打开配置页看一眼再返回，浮层就消失了。
+     *
+     * 只在开关开着时恢复：总开关关着时浮层本来就不该显示。
+     */
+    public static void restoreOverlayNow() {
+        AnswerOverlay o = sOverlay;
+        if (o == null) return;
+        if (!ToggleStore.appOn() || !ToggleStore.overlayOn()) return;
+        o.show();
     }
 
     /**
@@ -233,14 +286,18 @@ public class ReaderService extends AccessibilityService {
             return;
         }
         // 用户主动按的，不受冷却限制，但也要避开正在飞的请求
-        if (inFlight && System.currentTimeMillis() - inFlightSince < IN_FLIGHT_TIMEOUT_MS) {
+        if (inFlight.get() && System.currentTimeMillis() - inFlightSince < IN_FLIGHT_TIMEOUT_MS) {
             // 不丢弃：记下 deferredScan，让当前请求结束后补跑一次。
             // 原来这里直接 return，用户按了没反应，浮层停在「正在作答中」。
             deferredScan = true;
             Bus.publishStatus("正在作答中，稍后自动补扫", "busy");
             return;
         }
-        inFlight = false; inFlightSince = 0;          // 超时或残留状态，强制放行
+        // 超时或残留状态，强制放行。
+        // token 也要清零 —— 否则老线程的 finally 里 releaseInFlight(老 token)
+        // 会认为锁还是自己的，把新请求的锁误清掉（review 2026-11-30 C6）。
+        inFlightToken.set(0);
+        inFlight.set(false); inFlightSince = 0;
         forceNext = true;
         fastNext = fast;
         visionNext = vision;
@@ -248,16 +305,16 @@ public class ReaderService extends AccessibilityService {
                 : (fast ? "快速识别中…" : "正在识别当前页面…");
         Bus.publishStatus(busyText, "busy");
         // 走和自动扫描同一条链路，只是带上 force 标记
-        scanGen++;
+        scanGen.incrementAndGet();
         if (pending != null) { h.removeCallbacks(pending); pending = null; }
         attempt(0);
 
         // 兜底：attempt(0) 里若因 inFlight 被别的线程抢先而走 deferredScan 分支，
         // forceNext 会留在 true 但没有任何请求在跑，浮层就永久停在
         // 「正在识别当前页面…」。1.5s 后检查一次，还在就补扫。
-        final int gen = scanGen;
+        final int gen = scanGen.get();
         h.postDelayed(new Runnable() { public void run() {
-            if (gen != scanGen) return;          // 期间又有新的扫描，交给它
+            if (gen != scanGen.get()) return;    // 期间又有新的扫描，交给它
             if (!forceNext) return;              // 已被消费，正常路径
             Log.d(TAG, "force scan not consumed, retry");
             attempt(0);
@@ -346,6 +403,34 @@ public class ReaderService extends AccessibilityService {
 
         ToggleStore.init(this);
         ConfigStore.init(this);
+
+        // review 2026-11-30（C14）：重连时不能再 new 一套。
+        //
+        // onServiceConnected 在这些场景会被再次调用：a11y 服务被系统解绑后
+        // 重新绑定、配置变更导致服务重建、用户在设置里关掉再打开。
+        // 原来每次都 new AnswerOverlay + new Bus.Listener：
+        //   · 旧 overlay 的窗口还挂在 WindowManager 上 → 两个浮层叠在一起，
+        //     文字重影，且旧窗口的 View 引用泄漏
+        //   · Bus.setListener 只是覆盖引用，但旧 listener 仍被 Bus 内部持有
+        //     （如果实现是 add 而非 set）→ 一次 status 更新画两遍
+        // 先把旧的全清掉再建新的。
+        if (busListener != null) {
+            Bus.removeListener(busListener);
+            busListener = null;
+        }
+        if (overlay != null) {
+            try { overlay.hide(); } catch (Throwable ignore) { }
+            overlay = null;
+            sOverlay = null;
+        }
+        h.removeCallbacksAndMessages(null);
+        pending = null;
+        pollRunning = false;
+        pollTick = null;
+        inFlightToken.set(0);
+        inFlight.set(false);
+        inFlightSince = 0;
+
         overlay = new AnswerOverlay(this);
         sOverlay = overlay;
         sInstance = this;
@@ -426,7 +511,7 @@ public class ReaderService extends AccessibilityService {
     }
 
     /** 上次真正启动扫描链的时刻，用于抑制高频 windowContentChanged 导致的链互相取代 */
-    private long lastScanStartAt = 0;
+    private volatile long lastScanStartAt = 0;
     /**
      * 两次扫描链启动的最小间隔。
      *
@@ -461,15 +546,41 @@ public class ReaderService extends AccessibilityService {
         lastScanStartAt = now;
         if (pending != null) h.removeCallbacks(pending);
         // 作废正在跑的重试链（它内部的下一跳靠 scanGen 自杀）
-        scanGen++;
+        scanGen.incrementAndGet();
         pending = new Runnable() { public void run() { pending = null; scan(); } };
         h.postDelayed(pending, DEBOUNCE_MS);
+    }
+
+    private final java.util.concurrent.atomic.AtomicInteger inFlightToken =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /**
+     * 原子地获取「请求进行中」锁。
+     *
+     * review 2026-11-30（C7）：四个入口（handleText / handleWithImageUrl /
+     * handleWithOcr / attempt）各自 `if (inFlight) return;` 然后
+     * `inFlight = true;` —— check 和 set 之间不是原子的，两条链可以同时通过检查。
+     * 后果：两个请求并发 → 各自写 lastScreenHash / lastImageUrl，去重判断互相踩；
+     * 两个 OCR 线程同时对同一张临时图 hide/screencap/delete → 截屏失败或读到半张图。
+     *
+     * 用 AtomicBoolean.compareAndSet 把「检查+置位」合成一步，
+     * 并返回本次请求的代号，供 finally 里 releaseInFlight(token) 用。
+     *
+     * @return 代号（>0）拿到锁，可以发起请求；0 表示已有请求在飞
+     */
+    private int tryAcquireInFlight() {
+        if (inFlight.get()) return 0;
+        if (!inFlight.compareAndSet(false, true)) return 0;
+        int token = inFlightToken.incrementAndGet();
+        if (token == 0) token = inFlightToken.incrementAndGet();   // 跳过 0（0 = 无锁）
+        inFlightSince = System.currentTimeMillis();
+        return token;
     }
 
     private void scan() {
         if (reclaimStuckInFlight()) {
             // 卡住的请求已被清理，继续往下走
-        } else if (inFlight) {
+        } else if (inFlight.get()) {
             // 关键：不能静默丢帧。
             // 模型响应慢（实测 qoder 3.5~5s）时 inFlight 长时间为 true，
             // 用户在这期间翻到下一题，scheduleScan 排的那一跳到这里就被 return 掉，
@@ -493,14 +604,43 @@ public class ReaderService extends AccessibilityService {
      * 用户看到的现象是「翻页后浮层再也不更新」，只能杀进程恢复。
      */
     private boolean reclaimStuckInFlight() {
-        if (!inFlight) return false;
+        if (!inFlight.get()) return false;
         long age = System.currentTimeMillis() - inFlightSince;
         if (age < IN_FLIGHT_TIMEOUT_MS) return false;
-        Log.w(TAG, "inFlight stuck for " + age + "ms, force reclaim");
-        inFlight = false;
+        // 记下被清理的代号。老线程的 finally 里会调 releaseInFlight(token)，
+        // token 对不上就不会误清掉新请求的锁（review 2026-11-30 C6）。
+        int stale = inFlightToken.get();
+        Log.w(TAG, "inFlight stuck for " + age + "ms, force reclaim token=" + stale);
+        // CAS：只有 token 没变（没有新请求抢先）才清
+        if (!inFlightToken.compareAndSet(stale, 0)) {
+            Log.w(TAG, "reclaim skipped: token already advanced");
+            return false;
+        }
+        inFlight.set(false);
         inFlightSince = 0;
         Bus.publishStatus("上次请求超时，已恢复", "off");
         return true;
+    }
+
+    /**
+     * 释放「请求进行中」锁。
+     *
+     * review 2026-11-30（C6）：原来 finally 里直接 `inFlight = false`，
+     * 但 reclaimStuckInFlight 超时强制复位后，老线程还在跑 —— 它的 finally
+     * 会把**新请求**的锁清掉，导致第三个请求并发进来。
+     * 而视觉读超时（90s）和 IN_FLIGHT_TIMEOUT_MS（90s）完全相等，
+     * 加上截图前 2s+ 等待，正常慢请求必然先触发 reclaim。
+     *
+     * 加代号：只有 token 匹配才释放。
+     */
+    private void releaseInFlight(int token) {
+        if (inFlightToken.compareAndSet(token, 0)) {
+            inFlight.set(false);
+            inFlightSince = 0;
+        } else {
+            Log.w(TAG, "release skipped: token " + token + " != current "
+                    + inFlightToken.get() + " (already reclaimed)");
+        }
     }
 
     /** 请求结束后调用：如果有被推迟的扫描，补跑一次 */
@@ -575,12 +715,12 @@ public class ReaderService extends AccessibilityService {
      * 每开一条新链就 ++scanGen，旧链的下一跳发现代数变了直接退出。
      */
     private void attempt(final int n) {
-        attempt(n, scanGen);
+        attempt(n, scanGen.get());
     }
 
     private void attempt(final int n, final int gen) {
-        if (gen != scanGen) return;          // 这条链已被更新的扫描取代
-        if (inFlight) { deferredScan = true; return; }
+        if (gen != scanGen.get()) return;    // 这条链已被更新的扫描取代
+        if (inFlight.get()) { deferredScan = true; return; }
         String text = readAllWindows();
 
         // ── 主动识别：用户按了，就截图交给模型，不做任何判断 ──────────
@@ -937,7 +1077,7 @@ public class ReaderService extends AccessibilityService {
             handleWithOcr(a11yText, force, fast, vision);
             return;
         }
-        if (inFlight) { deferredScan = true; return; }
+        if (inFlight.get()) { deferredScan = true; return; }
         // 发送前就去重：同一张图（URL 相同）已经答过就别再发请求。
         // 不这么做的话，轮询每 2.5s 一跳都会把同一张图重发一遍，
         // 只有等服务端返回后才发现 stableKey 重复——实测 10 秒发了 5 次。
@@ -958,7 +1098,14 @@ public class ReaderService extends AccessibilityService {
             if (overlay != null && ToggleStore.overlayOn() && ToggleStore.appOn()) overlay.show();
             return;
         }
-        inFlight = true; inFlightSince = System.currentTimeMillis();
+        // 原子获取：前面的 if (inFlight.get()) 检查和这里的置位之间有窗口，
+        // 另一个线程可能抢先置位（review 2026-11-30 C7）。
+        final int tk = tryAcquireInFlight();
+        if (tk == 0) {
+            Log.d(TAG, "busy at acquire, defer");
+            deferredScan = true;
+            return;
+        }
         new Thread(new Runnable() { public void run() {
             try {
                 FORCE_TLS.set(force);
@@ -990,7 +1137,7 @@ public class ReaderService extends AccessibilityService {
                 Log.d(TAG, "image-url answer src=" + a.source + " type=" + a.type + " => " + a.text);
                 Bus.publishV2(a.stem, a.text, a.source, a.type, a.ms);
             } finally {
-                inFlight = false; inFlightSince = 0;
+                releaseInFlight(tk);
                 flushDeferredScan();
             }
         } }, "imgurl").start();
@@ -1009,7 +1156,7 @@ public class ReaderService extends AccessibilityService {
         //
         // 现在：设 deferredScan 让请求在上一轮结束后补跑，
         // 并且 force 时立刻给用户一个可见的状态，别让它停在「正在识别」。
-        if (inFlight) {
+        if (inFlight.get()) {
             Log.d(TAG, "OCR busy, defer (force=" + force + ")");
             deferredScan = true;
             if (force) {
@@ -1033,7 +1180,14 @@ public class ReaderService extends AccessibilityService {
             return;
         }
         lastOcrA11yText = a11yText;
-        inFlight = true; inFlightSince = System.currentTimeMillis();
+        // 原子获取：前面的 if (inFlight.get()) 检查和这里的置位之间有窗口，
+        // 另一个线程可能抢先置位（review 2026-11-30 C7）。
+        final int tk = tryAcquireInFlight();
+        if (tk == 0) {
+            Log.d(TAG, "busy at acquire, defer");
+            deferredScan = true;
+            return;
+        }
         new Thread(new Runnable() { public void run() {
             try {
                 FORCE_TLS.set(force);
@@ -1121,7 +1275,7 @@ public class ReaderService extends AccessibilityService {
                         + " count=" + a.count + " => " + a.text);
                 Bus.publishV2(a.stem, a.text, a.source, a.type, a.ms, a.count);
             } finally {
-                inFlight = false; inFlightSince = 0;
+                releaseInFlight(tk);
                 flushDeferredScan();   // 请求期间翻页了 → 补扫一次
             }
         } }).start();
@@ -1278,7 +1432,14 @@ public class ReaderService extends AccessibilityService {
         final String structured = readStructured();
         Log.d(TAG, "READ " + text.length() + " chars:\n"
                 + (text.length() > 1500 ? text.substring(0, 1500) + "…" : text));
-        inFlight = true; inFlightSince = System.currentTimeMillis();
+        // 原子获取：前面的 if (inFlight.get()) 检查和这里的置位之间有窗口，
+        // 另一个线程可能抢先置位（review 2026-11-30 C7）。
+        final int tk = tryAcquireInFlight();
+        if (tk == 0) {
+            Log.d(TAG, "busy at acquire, defer");
+            deferredScan = true;
+            return;
+        }
         new Thread(new Runnable() { public void run() {
             try {
                 FORCE_TLS.set(force);
@@ -1330,7 +1491,7 @@ public class ReaderService extends AccessibilityService {
                     }
                 } }, 400);
             } finally {
-                inFlight = false; inFlightSince = 0;
+                releaseInFlight(tk);
                 flushDeferredScan();   // 请求期间翻页了 → 补扫一次
             }
         } }).start();
@@ -1373,7 +1534,15 @@ public class ReaderService extends AccessibilityService {
             // 45s 不够稳 —— 超时会白等一轮，用户以为卡死。视觉单独给 90s。
             String vmode0 = VISION_TLS.get();
             boolean isVision = vmode0 != null && !vmode0.isEmpty();
-            conn.setReadTimeout(isVision ? 90000 : (image == null ? 30000 : 45000));
+            // 读超时必须严格小于 IN_FLIGHT_TIMEOUT_MS（90s）。
+        //
+        // review 2026-11-30（C6）：原来视觉读超时就是 90000，和自愈阈值
+        // 完全相等 —— 加上截图前 2s+ 等待，一次正常但偏慢的视觉请求
+        // 必然先触发 reclaim，把锁清掉，然后老线程的 finally 又清一次，
+        // 第三个请求并发进来。
+        // 取 60s：服务端请求总预算现在是 75s，手机端提前放弃，
+        // inFlight 由 finally 正常释放。
+        conn.setReadTimeout(isVision ? 60000 : (image == null ? 30000 : 45000));
 
             JSONObject body = new JSONObject();
             body.put("question", question);
@@ -1530,7 +1699,20 @@ public class ReaderService extends AccessibilityService {
             out.add(new TextNode(s, r.top, r.bottom, r.left, n.isEditable()));
         }
         int cnt = Math.min(n.getChildCount(), 300);
-        for (int i = 0; i < cnt; i++) collectNodes(n.getChild(i), out, seen, depth + 1);
+        for (int i = 0; i < cnt; i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            collectNodes(c, out, seen, depth + 1);
+            // review 2026-11-30（C19）：getChild() 每次返回一个新对象，
+            // 不回收就压在无障碍框架的缓存池里。一屏 300 个节点 × 每 2.5s
+            // 轮询一次，长期跑会涨。
+            //
+            // Android 14+ recycle() 已废弃（框架自己管），调用是 no-op 且有
+            // lint 警告；这里只对 API < 34 调，用 Build.VERSION 判断，
+            // 不靠 try/catch 掩盖 —— 老系统上 recycle 是真有用的。
+            if (c != null && android.os.Build.VERSION.SDK_INT < 34) {
+                try { c.recycle(); } catch (Throwable ignored) { }
+            }
+        }
     }
 
     /** 按 y 坐标 + 文本特征分成题干/选项/题型 */
@@ -1674,6 +1856,24 @@ public class ReaderService extends AccessibilityService {
         sRunning = false;
         Bus.removeListener(busListener);
         if (overlay != null) overlay.hide();
+        // review 2026-11-30（C15）：原来只撤监听和浮层，没清延迟任务和轮询。
+        //   · pending（防抖延迟扫描）还挂在 Handler 上 → 服务销毁后仍会触发
+        //     一次 scan()，拿着已经失效的 overlay 和 context
+        //   · pollTick 每 2.5s 一次，没人 removeCallbacks → 服务「死后」继续
+        //     截图 + 上送，日志里能看到旧 pid 仍在打 STATUS
+        //   · pollRunning 留着 → 下次 onServiceConnected 认为已在轮询，
+        //     不再启动，轮询彻底停掉
+        h.removeCallbacksAndMessages(null);
+        pending = null;
+        // pollTick 也挂在主线程 Handler 上（见 startPoll），
+        // 上面的 removeCallbacksAndMessages(null) 已经一并清掉。
+        pollRunning = false;
+        pollTick = null;
+        // 放掉请求锁：否则服务重启后 inFlight 残留为 true，
+        // reclaimStuckInFlight 要等 90s 才恢复（这期间按键全无反应）
+        inFlightToken.set(0);
+        inFlight.set(false);
+        inFlightSince = 0;
         super.onDestroy();
     }
 }

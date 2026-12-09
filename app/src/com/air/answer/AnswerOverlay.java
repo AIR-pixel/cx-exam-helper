@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.method.ScrollingMovementMethod;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -30,6 +31,7 @@ import android.widget.TextView;
  * a11y overlay 的 View 一样走 ViewRootImpl，照样被打上 setSkipScreenshot。
  */
 public final class AnswerOverlay {
+    private static final String TAG = "AnsOverlay";
 
     private static final int TYPE_A11Y_OVERLAY = 2032; // TYPE_ACCESSIBILITY_OVERLAY
 
@@ -86,6 +88,8 @@ public final class AnswerOverlay {
     private boolean attached = false;
     private String curType = "";
     private Runnable autoScroll;
+    /** 等布局就绪的重试次数（C12：防 detached 后无限自旋） */
+    private int layoutWaitCount = 0;
 
     public AnswerOverlay(Context ctx) {
         this.ctx = ctx;
@@ -188,8 +192,12 @@ public final class AnswerOverlay {
 
     public void hide() {
         h.post(new Runnable() { public void run() {
-            if (!attached) return;
+            // 不能在这里 early-return：scheduleAutoScroll 里那个等布局的
+            // Runnable 可能在 attached=false 之后才 post 出来，
+            // 不清理就让它继续自旋（review 2026-11-30 C12）。
             if (autoScroll != null) { h.removeCallbacks(autoScroll); autoScroll = null; }
+            layoutWaitCount = 0;
+            if (!attached) return;
             try { wm.removeView(card); } catch (Throwable ignored) {}
             attached = false;
             card = null;
@@ -391,11 +399,22 @@ public final class AnswerOverlay {
         final String text = answer == null ? "" : answer;
         if (text.isEmpty() || !attached || answerView == null) return;
         answerView.post(new Runnable() { public void run() {
-            // 布局完还没量高度，先等等
+            // 布局完还没量高度，先等等。
+            //
+            // review 2026-11-30（C12）：原来 postDelayed(this, 100) 无次数
+            // 上限、无 attached 检查 —— 浮层被 hide() 后 View 已经 detached，
+            // getHeight() 永远返回 0，于是一个 Runnable 无限自旋下去：
+            // 每 100ms 一次，永远不停。实测服务销毁后日志里还能看到它在跑。
+            // 给 30 次上限（3s），超过就放弃这次自动滚动。
             if (answerView.getHeight() <= 0) {
+                if (!attached || ++layoutWaitCount > 30) {
+                    Log.d(TAG, "autoscroll: layout never ready, give up");
+                    return;
+                }
                 answerView.postDelayed(this, 100);
                 return;
             }
+            layoutWaitCount = 0;
             boolean overflow = answerView.getLineCount() > 0
                     && answerView.getLayout() != null
                     && answerView.getLayout().getLineTop(answerView.getLineCount()) > answerView.getHeight();

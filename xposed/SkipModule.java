@@ -82,7 +82,33 @@ public class SkipModule implements IXposedHookLoadPackage {
     }
 
     /** 读标志文件决定这次要不要打 SKIP */
+    /**
+     * shouldApply 的结果缓存。
+     *
+     * review 2026-11-30（C17）：schedule() 每帧都调 shouldApply()，
+     * 而它每次都 File.exists() + FileInputStream + read + close ——
+     * 在 ViewRootImpl 的每一帧回调里做文件 I/O，掉帧是必然的。
+     *
+     * 缓存 1s：标志文件是用户手动开关的东西，1 秒延迟完全可以接受，
+     * 而帧回调的频率是 60/s —— 从 60 次 I/O 降到 1 次。
+     */
+    private static final long APPLY_CACHE_TTL_MS = 1000;
+    private static volatile long applyCacheAt = 0;
+    private static volatile boolean applyCacheVal = true;
+
     static boolean shouldApply() {
+        long now = System.currentTimeMillis();
+        // 首次 / 过期才重读文件
+        if (applyCacheAt != 0 && now - applyCacheAt < APPLY_CACHE_TTL_MS) {
+            return applyCacheVal;
+        }
+        boolean v = readFlagFile();
+        applyCacheVal = v;
+        applyCacheAt = now;
+        return v;
+    }
+
+    private static boolean readFlagFile() {
         File f = new File(FLAG);
         if (!f.exists()) return true;              // 默认开
         FileInputStream in = null;

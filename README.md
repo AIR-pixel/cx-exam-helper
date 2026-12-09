@@ -422,6 +422,15 @@ adb logcat -d | grep VolKey
 | 答完一题浮层显示「答案保存成功」 | `looksLikeQuestion` 第一行 `options.length >= 2` 短路了反馈语判据（已修，2026-11-30） | `isUiFeedback` 必须在选项数判断之前 |
 | 一屏 3 题只答出 2 题 | 填空/简答被「必须 ≥2 选项」判成非题目（已修，2026-11-30） | `parseVisionFull` 对 `type=blank/short` 只要求题干非空 |
 | 判断题被丢掉（一屏 2 题只答 1 题） | 判断题是陈述句，疑问词判据全不命中（已修，2026-11-30） | 加 `isJudgeShape`：type=judge + 2 选项 + 1 下标 |
+| 引擎 401/403 时显示「未识别到题目」 | 三层兜底各自只 warn，source=none 文案统一（已修，2026-11-30） | 收集 `visionErrors`，有错误就降级成 `source=error` 并列出具体原因 |
+| 按了 Vol+ 却返回「这一屏没有题目」 | 模型说没题就一票否决，用户按了等于没按（已修，2026-11-30） | `force=true` 时不否决，继续走单题视觉 → OCR |
+| 浮层显示 `{}` 或 `{"error":"..."}` | 模型对非题目页回空/错误对象，`renderAnswer` 渲染成字面量（已修，2026-11-30） | `isPlaceholderAnswer()` 在三处拦截 |
+| 同一屏反复识别，每次都等 4~8 秒 | 视觉答案从不入缓存 —— 题干是模型读的，调模型前不知道键（已修，2026-11-30） | 整屏图片缓存（md5 键，LRU 40 条 / TTL 10 分钟）+ 多题逐题入题库缓存；force 时跳过 |
+| 慢请求时服务端连烧 540 秒图 token | 每层 90s，最多串行 6 次，手机端 90s 就断了（已修，2026-12-09） | 请求级总预算 `ANSWER_REQUEST_BUDGET_MS`（视觉 75s / 文本 40s），`withBudget` 包所有视觉调用 |
+| 配置页看一眼返回，浮层就消失了 | `onPause` 只清 suppress 标志，没人重新 show（已修，2026-12-09） | 新增 `ReaderService.restoreOverlayNow()` |
+| 无障碍被挤掉后重绑，浮层重影 | 每次 `onServiceConnected` 都 new 一套，旧窗口没人 remove（已修，2026-12-09） | 重建前先 removeListener + hide + 清 Handler 回调 |
+| 单击音量键被当成双击 | 两个 hook 共用单槽 downTime 去重，互相覆盖（已修，2026-12-09） | `markSeen()`：DOWN/UP 各一个容量 8 的环形数组 + synchronized |
+| 直接 `node answer-server.mjs` 报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` | 插件的 peer 依赖只在 DSH 安装目录，不在 profile 的 node_modules | 必须 `node --import ./dsh-resolve-register.mjs answer-server.mjs`；manager 启动时自动带 |
 
 完整的代码 review（40 条问题分级）见 `docs/17-项目review-2026-11-30.md`。
 

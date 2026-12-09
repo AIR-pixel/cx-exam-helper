@@ -1004,6 +1004,48 @@ ok('多题视觉答案逐题入题库缓存', () => {
   ok('响应体剥掉 _norm', srv.includes('({ _norm, ...q }) => q'));
 });
 
+// ══════════════ review 2026-11-30：请求级总预算 ══════════════
+//
+// 每层用 ANSWER_VL_TIMEOUT_MS（90s），一次按键最多串行 6 次视觉调用，
+// 最坏 540s，而手机端 90s 就超时断开了 —— 服务端还在烧图 token。
+
+ok('有请求级总预算', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  ok('有 withBudget', srv.includes('function withBudget'));
+  ok('有 ANSWER_REQUEST_BUDGET_MS', srv.includes('ANSWER_REQUEST_BUDGET_MS'));
+  // 视觉路径预算必须小于手机端读超时（60s），否则预算没意义
+  const m = srv.match(/ANSWER_REQUEST_BUDGET_MS\s*\n?\s*\|\|\s*\(\s*image\s*\?\s*(\d+)\s*:\s*(\d+)\s*\)/);
+  ok('预算分段可解析', !!m, '要能读出视觉/文本两个预算');
+  if (m) {
+    const vision = Number(m[1]);
+    ok(`视觉预算 ${vision}ms 应小于手机读超时 60000ms`, vision < 60000);
+    ok(`视觉预算 ${vision}ms 应大于单次视觉耗时 11s`, vision > 11000);
+  }
+});
+
+ok('视觉调用都受预算约束', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  // 三个调用点都必须包 withBudget，不能裸调
+  const bare = srv.match(/await engineQoderVision(Multi|Full)\(image, fast\)/g) || [];
+  ok('没有裸调的视觉调用', bare.length === 0, `裸调 ${bare.length} 处：${bare.join(' / ')}`);
+  ok('vision-multi 包了预算', srv.includes("remain(), 'vision-multi'"));
+  ok('vision-first 包了预算', srv.includes("remain(), 'vision-first'"));
+  ok('重试包了预算', srv.includes("remain(), 'vision-multi 重试'") &&
+    srv.includes("remain(), 'vision-first 重试'"));
+  // 预算耗尽时不能发起重试
+  ok('重试前检查剩余预算', srv.includes('!m.notQuestion && remain() > 0') &&
+    srv.includes('!v.notQuestion && remain() > 0'));
+  ok('solve 也受预算约束', srv.includes("'solve'"));
+});
+
+ok('预算耗尽不发起等待', () => {
+  const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
+  // 预算 <=0 时直接 reject，不让已放弃的请求继续烧 token
+  ok('有 budgetMs <= 0 短路', srv.includes('if (budgetMs <= 0)'));
+  // 定时器要 unref，不能把进程吊住
+  ok('定时器 unref', srv.includes('t.unref()'));
+});
+
 // ══════════════ 报告 ══════════════
 console.log(`\n${'='.repeat(60)}`);
 if (fail === 0) {

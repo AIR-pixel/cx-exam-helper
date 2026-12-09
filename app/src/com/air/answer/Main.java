@@ -241,6 +241,13 @@ public class Main extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        // review 2026-11-30（C13）：原来只清标志，**没有任何地方重新 show** ——
+        // 打开配置页看一眼再返回，浮层就消失了，而配置页上仍写着「叠层：显示」。
+        //
+        // 恢复要在标志清掉之后主动 show：onResume 里 hideOverlayNow() 已经把
+        // 窗口从 WindowManager 摘掉了，suppress 标志只拦「新的 show」，
+        // 不会把已撤掉的窗口变回来。
         Bus.setSuppressOverlay(false);
+        ReaderService.restoreOverlayNow();
     }
 }
