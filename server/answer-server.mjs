@@ -40,6 +40,7 @@ import { parseScreen, parseStructured, parseAnswerText, countBlanks, detectType,
 import { AnswerCache } from './answer-cache.mjs';
 import { qoderAvailable, qoderChat, qoderModels } from './engine-qoder.mjs';
 import { workbuddyAvailable, workbuddyChat, workbuddyModels } from './engine-workbuddy.mjs';
+import { traeAvailable, traeChat, traeModels } from './engine-trae.mjs';
 
 const PORT = Number(process.env.ANSWER_PORT || 18888);
 
@@ -160,25 +161,35 @@ function buildMessages(q) {
 }
 
 /**
- * 引擎路由：workbuddy(hy3) 优先，qoder 兜底。
+ * 引擎路由：trae(deepseek-v4.1-flash) → workbuddy → qoder。
  *
- * 2026-12-09 air：「我的qoder没额度了，以后优先走dsh接入的workbuddy国际版的hy3，
- * 这个是免费的，不通的话再走qoder」
+ * ── 演进 ──
  *
- * ── 为什么要分两层而不是启动时选一个 ──
+ * 2026-12-09（上午）air：「我的qoder没额度了，以后优先走dsh接入的workbuddy
+ * 国际版的hy3，这个是免费的，不通的话再走qoder」
+ *   → 两级：workbuddy(hy3) → qoder
+ *
+ * 2026-12-09（下午）air：「hy3下架了，你是不是用的别的ai，如果是的话，
+ * 换成trae的DeepSeek v4.1 flash」
+ *   → 三级：trae(deepseek-v4.1-flash) → workbuddy → qoder
+ *
+ * hy3 确实下架了（上游 400 / code 11102），目录里那条是插件 merge app 渠道
+ * 和 CLI 渠道文档产生的陈旧数据。现在第一优先是 trae。
+ *
+ * ── 为什么要每次调用都按顺序试，而不是启动时选一个 ──
  *
  * 启动时选一个（像原来 `engineReq === 'qoder'` 那样）有个致命问题：
  * 额度耗尽是**运行时**才发生的。qoder 上午还好好的，下午额度用完，
  * 如果启动时就锁死引擎，服务会一直撞 403 直到用户手动重启。
  *
- * 所以做成「每次调用都按顺序试」：workbuddy 挂了当场降级到 qoder，
- * 反之亦然。代价是失败时多一次往返（几十到几百毫秒），换来的是
- * 用户永远不用管引擎这件事。
+ * 所以做成「每次调用都按顺序试」：trae 挂了当场降级 workbuddy，再挂降级
+ * qoder。代价是失败时多一次往返（几十到几百毫秒），换来的是用户永远
+ * 不用管引擎这件事。
  *
  * ── 失败判定 ──
  *
  * 只有「上游拒绝」类错误才降级：401/403（鉴权/额度）、11102（模型不可用）、
- * 11158（账号不支持）、超时、网络错误。
+ * 11158（账号不支持）、1005（套餐门）、超时、网络错误。
  * 主动 abort（外层 signal）不降级 —— 那是我们自己超时了，换引擎重试
  * 只会让用户多等一倍时间。
  *
@@ -189,12 +200,64 @@ function buildMessages(q) {
 async function routeChat(messages, opts = {}) {
   const errors = [];
 
-  // ── 1. workbuddy（hy3，免费）──
+  // ── 1. trae（deepseek-v4.1-flash，air 指定）──
+  //
+  // 2026-12-09 air：「换成trae的DeepSeek v4.1 flash」
+  //
+  // region 默认 cn：`.trae-auth.cn.json` 里的账号能用 deepseek-v4.1-flash。
+  // `.trae-auth.ai.json`（SG）的账号被套餐门挡住（event:error code=1005
+  // plan=5），用 ai 区域要换模型或升级套餐。
+  //
+  // reasoning_effort 走 low（wire 上是 light）：该模型默认 high，会先吐
+  // 一大段 reasoning_content，答题场景纯浪费 token 和时间。
+  const tr = traeAvailable(process.env.TRAE_REGION || 'cn');
+  if (tr.ok) {
+    try {
+      const out = await traeChat(messages, {
+        model: process.env.TRAE_MODEL || 'deepseek-v4.1-flash',
+        region: process.env.TRAE_REGION || 'cn',
+        images: opts.images,
+        isReasoning: false,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (out) {
+        if (errors.length) {
+          console.log(`[route] trae 接手（前序失败：${errors.join('；')}）`);
+        }
+        return out;
+      }
+      errors.push('trae: 空回答');
+    } catch (e) {
+      if (/请求被取消|aborted/i.test(e.message)) throw e;
+      errors.push(`trae: ${e.message}`);
+      console.warn(`[route] trae 失败，降级 workbuddy：${e.message}`);
+    }
+  } else {
+    errors.push(`trae 不可用: ${tr.reason}`);
+  }
+
+  // ── 2. workbuddy（默认 deepseek-v4.1-flash）──
+  //
+  // workbuddy 上也有 deepseek-v4.1-flash，实测视觉 5321ms，比之前靠
+  // hy4flash-free 兜底的 9189ms 快 3.9s。
+  //
+  // ── workbuddy 视觉模型速度实测（同一张试卷图，720 宽 / JPEG 60%）──
+  //
+  //   glm-5.3-flash            4945ms   ← 最快
+  //   deepseek-v4.1-flash      5321ms   ← 这里的默认
+  //   hy4flash                 6560ms
+  //   gpt-6-luna               7233ms
+  //   gemini-3.8-flash         8992ms
+  //   hy4flash-free            9189ms   ← 之前 hy3 下架后的兜底
+  //   kimi-k3.1-pro-highspeed 10440ms
+  //   hy4std                  19481ms
+  //
+  // 想要更快可以设 WORKBUDDY_MODEL=glm-5.3-flash（再省 0.4s）。
   const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
   if (wb.ok) {
     try {
       const out = await workbuddyChat(messages, {
-        model: process.env.WORKBUDDY_MODEL || 'hy3',
+        model: process.env.WORKBUDDY_MODEL || 'deepseek-v4.1-flash',
         region: process.env.WORKBUDDY_REGION || 'global',
         images: opts.images,
         isReasoning: false,
@@ -832,21 +895,24 @@ let engine;
  */
 let engineFallbackReason = '';
 
-if (engineReq === 'auto' || engineReq === 'qoder' || engineReq === 'workbuddy') {
-  // 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+if (engineReq === 'auto' || engineReq === 'qoder' || engineReq === 'workbuddy'
+    || engineReq === 'trae') {
+  // 2026-12-09 air（上午）：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+  // 2026-12-09 air（下午）：「hy3下架了，换成trae的DeepSeek v4.1 flash」
   //
   // 原来这里只看 qoder：qoder 额度用完（403）时直接降级 heuristic，
-  // 浮层上全是假答案。现在只要两个通道有一个能连就走 routeChat，
-  // 它内部按 workbuddy → qoder 顺序自己试。
+  // 浮层上全是假答案。现在只要三个通道有一个能连就走 routeChat，
+  // 它内部按 trae → workbuddy → qoder 顺序自己试。
+  const tr = traeAvailable(process.env.TRAE_REGION || 'cn');
   const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
   const qd = qoderAvailable('cn');
-  if (wb.ok || qd.ok) {
+  if (tr.ok || wb.ok || qd.ok) {
     engine = engineQoder;         // 内部走 routeChat
-    engineMode = wb.ok ? 'workbuddy' : 'qoder';
+    engineMode = tr.ok ? 'trae' : (wb.ok ? 'workbuddy' : 'qoder');
   } else {
     engine = engineHeuristic;
     engineMode = 'heuristic';
-    engineFallbackReason = `workbuddy: ${wb.reason}；qoder: ${qd.reason}`;
+    engineFallbackReason = `trae: ${tr.reason}；workbuddy: ${wb.reason}；qoder: ${qd.reason}`;
     console.log(`[engine] ${engineReq} -> heuristic (${engineFallbackReason})`);
   }
 } else if (engineReq === 'openai') {
@@ -870,17 +936,19 @@ if (engineReq === 'auto' || engineReq === 'qoder' || engineReq === 'workbuddy') 
 const isPlaceholderEngine = engineMode === 'heuristic' || engineMode === 'echo';
 
 /**
- * 有没有可用的真 AI 引擎（workbuddy 或 qoder 任一）。
+ * 有没有可用的真 AI 引擎（trae / workbuddy / qoder 任一）。
  *
- * 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
- * 所以「能不能走视觉」不再看 engineMode === 'qoder'，而是看这两个通道
- * 有没有至少一个能连。routeChat 内部会按 workbuddy → qoder 顺序自己试。
+ * 2026-12-09 air：「优先走 workbuddy，不通的话再走 qoder」，后改「换成 trae」
+ * 所以「能不能走视觉」不再看 engineMode === 'qoder'，而是看这三个通道
+ * 有没有至少一个能连。routeChat 内部会按 trae → workbuddy → qoder 顺序自己试。
  */
 const hasAiEngine = (() => {
+  const tr = traeAvailable(process.env.TRAE_REGION || 'cn');
   const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
   const qd = qoderAvailable('cn');
-  const ok = wb.ok || qd.ok;
-  console.log(`[engine] workbuddy=${wb.ok ? 'OK' : wb.reason}  qoder=${qd.ok ? 'OK' : qd.reason}`);
+  const ok = tr.ok || wb.ok || qd.ok;
+  console.log(`[engine] trae=${tr.ok ? 'OK' : tr.reason}  `
+    + `workbuddy=${wb.ok ? 'OK' : wb.reason}  qoder=${qd.ok ? 'OK' : qd.reason}`);
   return ok;
 })();
 

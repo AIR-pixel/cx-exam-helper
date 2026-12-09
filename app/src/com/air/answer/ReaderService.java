@@ -61,11 +61,30 @@ public class ReaderService extends AccessibilityService {
     /**
      * 截图上送前的目标宽度。
      *
-     * 屏幕本身 1080×2400，缩到 1080 宽不损失任何信息；
-     * JPEG 85% 后约 300~500KB，base64 后 400~700KB，
-     * 远低于服务端 24MB 上限，也不会卡在原来 4MB 的边界上。
+     * ── 2026-12-09 air 反馈「一道题要 9-16 秒」后实测下调 ──
+     *
+     * 原来 1080 宽 + JPEG 85%（~420KB），实测端到端 8835ms。
+     * 逐档实测同一张试卷图（服务端 workbuddy hy4flash-free）：
+     *
+     *   1080 宽 / q85   242KB   8835ms
+     *    720 宽 / q60    89KB   5637ms   ← 省 3.2s，答案完全一致
+     *    540 宽 / q50    53KB   6545ms   ← 反而更慢
+     *
+     * 540 反而更慢说明**瓶颈不在传输而在模型推理**：图越小，
+     * 模型要自己猜的细节越多（字变糊），思考时间反而涨。
+     * 720 是甜点 —— 汉字在这个尺寸下仍然清晰可辨。
+     *
+     * 端到端耗时里传输只占几十毫秒（242KB vs 89KB 差 153KB，
+     * USB/WiFi 传这个量级可以忽略），省下的 3.2s 全部来自
+     * 模型处理更小的图。
      */
-    private static final int TARGET_SCREEN_WIDTH = 1080;
+    private static final int TARGET_SCREEN_WIDTH = 720;
+
+    /**
+     * JPEG 质量。60% 在 720 宽下汉字边缘仍然清晰，
+     * 体积比 q85 小 63%（实测 242KB → 89KB）。
+     */
+    private static final int JPEG_QUALITY = 60;
 
     // 音量键双击开关
     private static final long DOUBLE_TAP_MS = 500;   // 两次短按间隔上限
@@ -1403,7 +1422,7 @@ public class ReaderService extends AccessibilityService {
             }
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             try {
-                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bos);
+                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos);
             } finally {
                 try { bos.close(); } catch (java.io.IOException ignored) { }
             }

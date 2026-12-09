@@ -326,8 +326,8 @@ t('视觉解析失败要重试一次', () => {
 t('fast 档走视觉时用快模型', () => {
   // 视觉慢主要是模型端推理，mmodel 比 dfmodel 快 1~2s，这个任务上效果没差别。
   //
-  // 2026-12-09 改：视觉不再直接调 qoderChat，而是走 routeChat（workbuddy
-  // 优先 → qoder 兜底）。所以断言要分成两处：
+  // 2026-12-09 改：视觉不再直接调 qoderChat，而是走 routeChat（三级路由：
+  // trae → workbuddy → qoder）。所以断言要分成两处：
   //   · 视觉函数本身必须把 fast 标志传下去
   //   · routeChat 内部按 fast 选 qoder 的快模型
   const i = src.indexOf('async function engineQoderVisionFull');
@@ -336,31 +336,47 @@ t('fast 档走视觉时用快模型', () => {
   assert.ok(seg.includes('routeChat('), '视觉函数必须走 routeChat');
 
   const ri = src.indexOf('async function routeChat');
-  const rseg = src.slice(ri, ri + 3000);
+  const rseg = src.slice(ri, ri + 6000);
   assert.ok(rseg.includes('QODER_FAST_MODEL'), 'routeChat 必须按 fast 换快模型');
   assert.ok(rseg.includes('reasoningEffort'), 'routeChat 必须按 fast 降思考深度');
 });
 
-t('引擎路由：workbuddy 优先，qoder 兜底', () => {
-  // 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+t('引擎路由：trae → workbuddy → qoder 三级', () => {
+  // 2026-12-09（上午）air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+  // 2026-12-09（下午）air：「hy3下架了，换成trae的DeepSeek v4.1 flash」
   const ri = src.indexOf('async function routeChat');
-  const rseg = src.slice(ri, ri + 3000);
-  assert.ok(rseg.includes('workbuddyChat('), '必须先试 workbuddy');
+  const rseg = src.slice(ri, ri + 6000);
+  assert.ok(rseg.includes('traeChat('), '必须先试 trae');
+  assert.ok(rseg.includes('workbuddyChat('), '必须兜底 workbuddy');
   assert.ok(rseg.includes('qoderChat('), '必须兜底 qoder');
-  // 顺序：workbuddy 必须在 qoder 之前
-  assert.ok(rseg.indexOf('workbuddyChat(') < rseg.indexOf('qoderChat('),
-    'workbuddy 必须排在 qoder 之前');
-  // 默认模型 hy3
-  assert.ok(rseg.includes("|| 'hy3'"), '默认模型必须是 hy3');
+  // 顺序：trae < workbuddy < qoder
+  const iT = rseg.indexOf('traeChat(');
+  const iW = rseg.indexOf('workbuddyChat(');
+  const iQ = rseg.indexOf('qoderChat(');
+  assert.ok(iT < iW && iW < iQ, `顺序必须是 trae < workbuddy < qoder（实测 ${iT}/${iW}/${iQ}）`);
+  // 默认模型：trae 和 workbuddy 都是 deepseek-v4.1-flash
+  assert.ok(rseg.includes("|| 'deepseek-v4.1-flash'"),
+    '默认模型必须是 deepseek-v4.1-flash');
   // 主动取消不降级（换引擎重试只会让用户多等一倍）
   assert.ok(/请求被取消|aborted/.test(rseg), '主动取消不能降级重试');
-  // 两个通道都挂时要把原因都报出来
-  assert.ok(rseg.includes('qoder 也不可用'), '双通道都挂要报两个原因');
+  // 三个通道都挂时要把原因都报出来
+  assert.ok(rseg.includes('qoder 也不可用'), '全挂要报所有原因');
+});
+
+t('引擎选择块：auto 走三级路由，engineMode 报 trae', () => {
+  const i = src.indexOf("engineReq === 'auto'");
+  const seg = src.slice(i, i + 1500);
+  assert.ok(seg.includes('traeAvailable('), '引擎选择必须查 trae');
+  assert.ok(seg.includes('workbuddyAvailable('), '引擎选择必须查 workbuddy');
+  assert.ok(seg.includes('qoderAvailable('), '引擎选择必须查 qoder');
+  assert.ok(seg.includes("tr.ok ? 'trae'"), 'engineMode 必须能报 trae');
 });
 
 t('视觉门槛看「有没有 AI 引擎」而不是 engineMode===qoder', () => {
-  // qoder 额度用完时不能再降级 heuristic —— workbuddy 还能用
+  // qoder 额度用完时不能再降级 heuristic —— trae / workbuddy 还能用
   assert.ok(src.includes('const hasAiEngine'), '必须有 hasAiEngine');
+  assert.ok(src.includes('traeAvailable(process.env.TRAE_REGION'),
+    'hasAiEngine 要查 trae');
   assert.ok(src.includes('workbuddyAvailable(process.env.WORKBUDDY_REGION'),
     'hasAiEngine 要查 workbuddy');
   assert.ok(src.includes('qoderAvailable(\'cn\')'), 'hasAiEngine 要查 qoder');
