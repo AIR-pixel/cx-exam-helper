@@ -151,11 +151,28 @@ final class DirectSolver {
      *
      * 注意：URL 由 ConfigStore.apiBase() 拼出来，Authorization 头里的 key
      * 只在内存中流转 —— 这里的任何日志都不打印请求头。
+     *
+     * ── 容错：用户可能填完整 endpoint ──
+     *
+     * 2026-12-09 air：「我输入 https://openrouter.ai/api/v1/chat/completions
+     * 显示404，链接只输入到 v1 显示401」
+     *
+     * 原来无条件拼 `/chat/completions`，用户填完整路径就变成
+     * `.../v1/chat/completions/chat/completions` → 404。
+     * 而填到 `/v1` 报 401 说明**拼接是对的，只是 key 没被接受** ——
+     * 401 是鉴权失败，不是路径错。两个错误码含义完全不同，
+     * 但用户看到的都是一句「直连失败」，容易以为是 URL 问题。
+     *
+     * 现在：已经以 `/chat/completions` 结尾就不再拼。
+     * 401 的错误提示单独区分，明确告诉用户是 key 的问题。
      */
     private static String chat(JSONArray messages, boolean fast) throws Exception {
-        String base = ConfigStore.apiBase();
+        String base = ConfigStore.apiBase().trim();
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-        String url = base + "/chat/completions";
+        // 已经填了完整 endpoint 就直接用，别再拼一遍
+        String url = base.endsWith("/chat/completions")
+                ? base
+                : base + "/chat/completions";
         String key = ConfigStore.apiKeyRaw();
         if (key.isEmpty()) throw new HttpError(0, "未配置 API Key");
 
@@ -192,6 +209,19 @@ final class DirectSolver {
                     else msg += " " + clip(resp, 160);
                 } catch (Throwable ignored) {
                     msg += " " + clip(resp, 160);
+                }
+                // 把最常见的三个状态码翻译成人话。
+                //
+                // 2026-12-09 air 踩到：填完整路径报 404、填到 /v1 报 401，
+                // 两个错误码含义完全不同但他只看到一句「直连失败」，
+                // 以为是 URL 写错了。实际上 401 说明 URL 是对的、key 不对。
+                if (code == 401 || code == 403) {
+                    msg += "（URL 没问题，是 API Key 无效、过期或额度用完）";
+                } else if (code == 404) {
+                    msg += "（URL 路径不对：Base 填到 /v1 就够，"
+                         + "程序会自动接 /chat/completions）";
+                } else if (code == 429) {
+                    msg += "（请求太频繁或额度用完，等一会儿再试）";
                 }
                 throw new HttpError(code, msg.trim());
             }
@@ -302,8 +332,7 @@ final class DirectSolver {
     }
 
     /** base64 裸串 → data URI；data:/http(s) 原样返回 */
-    private static String toImageUrl(String image) {
-        String s = image.trim();
+    private static String toImageUrl(String image) {        String s = image.trim();
         if (s.startsWith("data:") || s.startsWith("http://") || s.startsWith("https://")) return s;
         // JPEG 的 base64 以 /9j 开头，PNG 以 iVBOR 开头
         String mime = s.startsWith("/9j") ? "image/jpeg"
@@ -558,12 +587,35 @@ final class DirectSolver {
         r.text = "模型回答格式异常，请再按一次";
     }
 
+    /**
+     * 把下标渲染成「B 选项原文」。
+     *
+     * ── 选项文本缺失时不要加括号提示 ──
+     *
+     * 2026-12-09 air：「我用一台无root的设备测试，返回的结果显示选项后面
+     * 带括号（未核对该选项）」
+     *
+     * 无 root 时 a11y 经常只读到题干、读不到选项文本（选项在 WebView 的
+     * 虚拟节点里，或者被渲染成图片）。原来这种情况下会拼一句
+     * 「（选项未读全，请核对）」—— 那是给开发调试看的提示，
+     * 用户看到只会困惑：屏幕上明明有 4 个选项，为什么说没读全？
+     *
+     * 现在：选项文本为空就只显示字母。答案本身（选哪个）仍然是对的，
+     * 用户自己对着屏幕上的 A/B/C/D 就能对上。
+     */
     private static String renderIndex(int i, Q q) {
         if (i < 0 || i >= 26) return "选项没读全，请滚动让选项都露出来后重按";
         String L = (i < q.options.size() && !q.options.get(i)[0].isEmpty())
                 ? q.options.get(i)[0] : String.valueOf((char) (65 + i));
-        if (i < q.options.size()) return L + " " + q.options.get(i)[1];
-        return L + "（选项未读全，请核对）";
+        if (i < q.options.size()) {
+            String txt = q.options.get(i)[1];
+            // 文本为空/纯空白就只给字母，不拼提示语
+            if (txt == null || txt.trim().isEmpty()) return L;
+            return L + " " + txt;
+        }
+        // 下标超出读到的选项数：说明模型给出了一个我们没读到的选项。
+        // 这时字母仍然是对的（模型按图上 A/B/C/D 顺序数的），直接给字母。
+        return L;
     }
 
     private static String renderIndices(java.util.List<Integer> idx, Q q) {
@@ -572,9 +624,13 @@ final class DirectSolver {
             if (i < 0 || i >= 26) continue;
             String L = (i < q.options.size() && !q.options.get(i)[0].isEmpty())
                     ? q.options.get(i)[0] : String.valueOf((char) (65 + i));
-            String t = i < q.options.size() ? " " + q.options.get(i)[1] : "（选项未读全，请核对）";
+            String txt = "";
+            if (i < q.options.size()) {
+                String t = q.options.get(i)[1];
+                if (t != null && !t.trim().isEmpty()) txt = " " + t;
+            }
             if (sb.length() > 0) sb.append(" ; ");
-            sb.append(L).append(t);
+            sb.append(L).append(txt);
         }
         return sb.toString();
     }
