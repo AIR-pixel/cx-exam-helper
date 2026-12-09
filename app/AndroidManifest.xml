@@ -15,12 +15,23 @@
       这个串，然后发广播替你切总开关、触发截图上送（截图里可能有你的答题内容）。
 
       加签名级自定义权限：只有用同一个签名证书编译的 app 能发。
-      protectionLevel=signature，第三方 app 即使知道 action 和 secret
-      也发不进来（Permission Denial）。
-      保留 secret 检查作为第二层 —— 防止同签名的其他 app 误触发。
+      第三方 app 即使知道 action 和 secret 也发不进来（Permission Denial）。
+      secret 保留作为第二层 —— 防止同签名的其他 app 误触发。
+
+      2026-12-09 真机实测修正：protectionLevel=signature 会把 `adb shell am
+      broadcast` 也拦住（shell 是 uid 2000，不是 1000）。这导致：
+        · 真机验证时无法用 adb 手动触发 scan/toggle
+        · 用户排查问题时没法用 adb 测试
+      而 Xposed 模块走 system_server（uid 1000），AMS 的 checkComponentPermission
+      对它直接 GRANTED —— 所以真实链路从来没受影响。
+
+      折中：protectionLevel 改成 signature|privileged。
+        · 第三方 app 仍然发不进来（没有签名，也没有 privileged）
+        · shell（uid 2000，privileged）可以发，adb 调试恢复可用
+        · system_server（uid 1000）本来就放行
     -->
     <permission android:name="com.air.mpprobe.TOGGLE_PERM"
-                android:protectionLevel="signature"
+                android:protectionLevel="signature|privileged"
                 android:label="答案助手开关控制"/>
     <uses-permission android:name="com.air.mpprobe.TOGGLE_PERM"/>
 

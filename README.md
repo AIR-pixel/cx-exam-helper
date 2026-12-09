@@ -411,6 +411,7 @@ adb logcat -d | grep VolKey
 | 浮层贴出桌面天气/聊天列表 | 视觉把非题目页当题目（已修，2026-11-26） | 确认服务端是新版；`parseVisionFull` 有 `notQuestion` 闸门 |
 | WiFi 重启后没自动连 | zygote 重启不恢复 WiFi | `adb shell su -c "svc wifi enable"` |
 | `node vision-only.mjs` 报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` | 少了 loader | 必须 `node --import ./dsh-resolve-register.mjs`，且 `cd server` |
+| `adb shell am broadcast` 发 TOGGLE 没反应 | 2026-12-09 加的签名权限 `TOGGLE_PERM` 挡住了 shell（uid 2000 不是 1000）。Xposed 模块走 system_server 不受影响，只是 adb 手动调试要绕过 | 用 `adb shell su -c 'am broadcast -a com.air.mpprobe.TOGGLE --es which scan --es secret cx-helper-2026-toggle -f 0x01000000 -p com.air.mpprobe'` |
 | 无障碍设置写了但 `settings get` 返回 null | 服务类名写错。正确值是 `com.air.mpprobe/com.air.mpprobe.ReaderService`（`.ReaderService` 是相对包名展开，**不是** `com.air.answer.ReaderService`）。写错时 HyperOS 静默清空整个列表，看起来像权限被拒 | 用正确类名重写；`adb shell dumpsys package com.air.mpprobe \| grep ReaderService` 确认 |
 | 重装 APK 后音量键全废，logcat 里一条 VolKey 都没有 | LSPosed 的 `modules.apk_path` 记的是旧路径，重装后失效。LSPosed 日志写 `/data/adb/lspd/log/modules_*.log`，**不走 logcat** | 拉 `modules_config.db` → 改 `apk_path` 为新的 `codePath` + `/base.apk` → 推回 → `kill -9` system_server |
 | 手机显示「PC 连接失败: EOFException」 | 图太大被服务端拒（老版 4MB 上限）。整屏 PNG base64 后 4MB+ | 新版已把上限提到 24MB 且手机端缩成 JPEG（4245KB → 496KB）。确认两端都是新版 |
