@@ -123,20 +123,21 @@
   <section class="card">
     <h2>接口配置</h2>
     <div id="dshBox">
-      <h2 style="margin-top:0">DSH / qoder 接口</h2>
-      <div class="row"><label>区域</label>
+      <h2 style="margin-top:0">DSH 接口（workbuddy → qoder 自动路由）</h2>
+      <p class="hint" style="margin:0 0 8px">2026-12-09 起引擎优先级：<b>workbuddy 国际版 hy3（免费）→ qoder 兜底</b>。每次调用按顺序试，额度耗尽会自动换通道，不用手动切换。</p>
+      <div class="row"><label>qoder 区域</label>
         <select id="cfgRegion"><option value="cn">cn（国内）</option><option value="global">global</option></select>
       </div>
-      <div class="row"><label>模型 key</label><input id="cfgQModel" placeholder="dfmodel"></div>
-      <div class="row"><label>视觉模型</label><input id="cfgVlModel" placeholder="留空=同上；dfmodel/gmodel_latest/mmodel 可看图"></div>
-      <div class="row"><label>PAT</label><input id="cfgQPat" type="password" placeholder="留空则用本地 ~/.dsh 凭据"></div>
-      <p class="hint" id="patHint">留空自动读取 ~/.dsh/.qoder-accounts.cn.json；填写则覆盖。</p>
+      <div class="row"><label>qoder 模型</label><input id="cfgQModel" placeholder="dfmodel"></div>
+      <div class="row"><label>qoder 视觉</label><input id="cfgVlModel" placeholder="留空=同上；dfmodel/gmodel_latest/mmodel 可看图"></div>
+      <div class="row"><label>qoder PAT</label><input id="cfgQPat" type="password" placeholder="留空则用本地 ~/.dsh 凭据"></div>
+      <p class="hint" id="patHint">留空自动读取 ~/.dsh/.qoder-accounts.cn.json；填写则覆盖。workbuddy 凭据自动读 ~/.dsh/workbuddy-vault/global/，无需配置。</p>
     </div>
     <div class="sep"></div>
     <div id="visionBox">
-      <h2 style="margin-top:0">图片题视觉兜底</h2>
-      <div class="row"><label>启用</label><input id="cfgVision" type="checkbox"><span class="hint" style="margin:0">OCR 读不出题干时把原图交给视觉模型（几何图/结构式才走，纯文字题不烧图片额度）</span></div>
-      <div class="row"><label>汉字阈值</label><input id="cfgMinHan" type="number" min="0" max="100"><span class="hint" style="margin:0">OCR 有效汉字低于此数判为「读不出题干」，默认 8</span></div>
+      <h2 style="margin-top:0">图片题视觉识别</h2>
+      <div class="row"><label>启用</label><input id="cfgVision" type="checkbox"><span class="hint" style="margin:0">整屏截图直接交给视觉模型读图（OCR 已于 2026-12-09 移除，图片题一律走这里）</span></div>
+      <div class="row"><label>汉字阈值</label><input id="cfgMinHan" type="number" min="0" max="100"><span class="hint" style="margin:0">已失效 —— 原是「OCR 有效汉字低于此数就改走视觉」的分流阈值，现在视觉是唯一路径。保留配置项只为兼容旧 config.json</span></div>
     </div>
     <div class="sep"></div>
     <div id="apiBox">

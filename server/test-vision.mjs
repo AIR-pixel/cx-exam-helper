@@ -1,23 +1,21 @@
 /**
- * 视觉分流测试
+ * 视觉路径测试
  *
- * 覆盖 shouldUseVision / detectImageMime —— 决定「OCR 够了」还是「让模型看图」。
+ * 覆盖 detectImageMime / parseVisionFull / parseVisionMulti —— 视觉是现在唯一的读图路径。
  *
- * 为什么这两个函数必须单测：分流判错的两个方向都很难在真机上察觉。
- *   漏判（该看图却走了 OCR）：模型拿着残缺题干硬猜，答案看着像模像样但是错的，
- *                            比报错更危险 —— 用户不会怀疑。
- *   误判（文字题也去调视觉）：每题多烧 330KB 图片 token，慢 3-7 秒，
- *                            而且对纯文字题没有任何收益。
+ * 为什么这些必须单测：判错的两个方向都很难在真机上察觉。
+ *   读不出题目（该认的题被丢掉）：浮层上少一道题，用户以为答全了。
+ *   误判（把非题目页当题）：浮层贴出一段垃圾内容，比报错更危险 ——
+ *                            用户不会怀疑那是错的。
  *
- * 判据核心是「有效汉字数」而不是总长度：OCR 噪声（时间/电量/KB/s/上一题残留）
- * 都是短碎片，拼起来也不短，但有效信息为零。用长度判断会漏判。
+ * 早年的 shouldUseVision（按「有效汉字数」在文本/视觉之间分流）已随 OCR 一起删除：
+ * 视觉现在是唯一读图路径，不再需要分流判据，对应的测试组也一并移除。
  */
 import assert from 'node:assert/strict';
 
 process.env.ANSWER_NO_LISTEN = '1';
 
 const mod = await import('./answer-server.mjs');
-const shouldUseVision = mod.__test_shouldUseVision;
 const detectImageMime = mod.__test_detectImageMime;
 
 let pass = 0, fail = 0;
@@ -30,86 +28,7 @@ const t = (name, fn) => {
 delete process.env.ANSWER_VISION;
 delete process.env.ANSWER_VISION_MIN_HAN;
 
-console.log('\n=== 1. 该走视觉：题干根本没读到 ===');
-t('q.stem 为空 → 视觉', () => {
-  assert.equal(shouldUseVision({ stem: '' }, '随便什么'), true);
-});
-t('q 为 null → 视觉', () => {
-  assert.equal(shouldUseVision(null, 'x'), true);
-});
-t('stem 只有空白 → 视觉', () => {
-  assert.equal(shouldUseVision({ stem: '   ' }, 'x'), true);
-});
-
-console.log('\n=== 2. 该走视觉：OCR 有效汉字不足 ===');
-t('纯噪声（时间/电量/速率）→ 视觉', () => {
-  // 这正是设置页/状态栏的典型 OCR 输出：一堆碎片，零有效信息
-  assert.equal(shouldUseVision({ stem: '0.43\n5G\n2:59\nKB/s' }, '0.43\n5G\n2:59\nKB/s'), true);
-});
-t('图形题只有标注字母和数字 → 视觉', () => {
-  // 实测那张无中文的几何题截图，OCR 出来就是这个
-  const ocr = 'ABC BC = 90 AC = 3 GBC = 40 AB A5';
-  assert.equal(shouldUseVision({ stem: ocr }, ocr), true);
-});
-t('汉字刚好 7 个（低于默认阈值 8）→ 视觉', () => {
-  const ocr = '一二三四五六七 A B C 12 34';
-  assert.equal(shouldUseVision({ stem: ocr }, ocr), true);
-});
-t('汉字 8 个（达到阈值）且无图形词 → 不走视觉', () => {
-  const ocr = '一二三四五六七八 A B C';
-  assert.equal(shouldUseVision({ stem: ocr }, ocr), false);
-});
-
-console.log('\n=== 3. 该走视觉：题干含图形提示词 ===');
-for (const kw of ['如图', '下图', '上图', '图中', '图示', '坐标', '曲线', '电路', '结构式', '几何', '阴影', '面积', '周长']) {
-  t(`含「${kw}」→ 视觉`, () => {
-    const stem = `已知条件充足的一段完整中文题干，${kw}所示求结果`;
-    assert.equal(shouldUseVision({ stem }, stem), true);
-  });
-}
-t('「如图所示」完整句子 → 视觉', () => {
-  const stem = '如图所示，直角三角形 ABC 中，∠C=90°，求斜边长度';
-  assert.equal(shouldUseVision({ stem }, stem), true);
-});
-
-console.log('\n=== 4. 不走视觉：纯文字题 ===');
-t('正常单选题 → 文本引擎', () => {
-  const stem = 'IP 协议工作在哪一层？这是网络分层的基础知识';
-  assert.equal(shouldUseVision({ stem }, stem), false);
-});
-t('长题干简答题 → 文本引擎', () => {
-  const stem = '请简述传输控制协议的三次握手过程，并说明每一步的作用与目的';
-  assert.equal(shouldUseVision({ stem }, stem), false);
-});
-t('题干够长且 OCR 也一致 → 文本引擎', () => {
-  const ocr = '下列哪一项属于应用层协议，请从选项中选择一个正确答案';
-  assert.equal(shouldUseVision({ stem: ocr }, ocr), false);
-});
-
-console.log('\n=== 5. 开关与阈值可配 ===');
-t('ANSWER_VISION=0 全关', () => {
-  process.env.ANSWER_VISION = '0';
-  try {
-    assert.equal(shouldUseVision(null, 'x'), false);
-    assert.equal(shouldUseVision({ stem: '如图' }, '如图'), false);
-  } finally { delete process.env.ANSWER_VISION; }
-});
-t('ANSWER_VISION_MIN_HAN=0 时纯数字也算够', () => {
-  process.env.ANSWER_VISION_MIN_HAN = '0';
-  try {
-    // 汉字 0 个，但阈值 0 → 不算「不足」，也不含图形词 → 不走视觉
-    assert.equal(shouldUseVision({ stem: 'ABC 123' }, 'ABC 123'), false);
-  } finally { delete process.env.ANSWER_VISION_MIN_HAN; }
-});
-t('阈值调高到 20 时 10 个汉字也算不足', () => {
-  process.env.ANSWER_VISION_MIN_HAN = '20';
-  try {
-    const ocr = '一二三四五六七八九十';
-    assert.equal(shouldUseVision({ stem: ocr }, ocr), true);
-  } finally { delete process.env.ANSWER_VISION_MIN_HAN; }
-});
-
-console.log('\n=== 6. 图片 MIME 嗅探 ===');
+console.log('\n=== 1. 图片 MIME 嗅探 ===');
 t('PNG', () => {
   assert.equal(detectImageMime('iVBORw0KGgoAAAANSUhEUg'), 'image/png');
 });
@@ -129,26 +48,7 @@ t('空串 → 默认 png（不抛）', () => {
   assert.equal(detectImageMime(''), 'image/png');
 });
 
-console.log('\n=== 7. 回归：OCR 为空但 stem 完整时不该误判（review 修复）===');
-// 场景：a11y 读到了完整题干（文字题），但 OCR 服务没起/超时 → ocrText 为空。
-// 修复前只看 ocrText 的汉字数 → 判成「读不出题干」→ 白烧一次图片 token。
-t('stem 27 个汉字 + ocrText 空 → 不走视觉', () => {
-  const stem = '下列哪一项属于应用层协议，请从四个选项中选择一个正确答案';
-  assert.equal(shouldUseVision({ stem }, ''), false);
-});
-t('stem 27 个汉字 + ocrText 为空串以外的假值 → 不走视觉', () => {
-  const stem = '下列哪一项属于应用层协议，请从四个选项中选择一个正确答案';
-  assert.equal(shouldUseVision({ stem }, null), false);
-});
-t('stem 和 ocrText 都短 → 仍走视觉', () => {
-  assert.equal(shouldUseVision({ stem: 'AB' }, 'CD'), true);
-});
-t('stem 短但 ocrText 长 → 取较大者，不走视觉', () => {
-  const ocr = '这是一段足够长的识别文本包含很多汉字内容';
-  assert.equal(shouldUseVision({ stem: 'AB' }, ocr), false);
-});
-
-console.log('\n=== 8. 选项索引渲染（真机实测后修正语义）===');
+console.log('\n=== 2. 选项索引渲染（真机实测后修正语义）===');
 const renderAnswer = mod.__test_renderAnswer;
 const q4 = {
   type: 'single',
@@ -269,16 +169,16 @@ t('guard 在缓存查询之前（避免脏缓存绕过）', () => {
 });
 
 console.log('\n=== 12. 视觉主路径：整屏交给模型（真机实测三题）===');
-// 背景：OCR + 几何恢复那条路一直在跟版式搏斗，第 7/10/5 题各踩一个坑，
+// 背景：早年「抄文字 + 几何恢复」那条路一直在跟版式搏斗，第 7/10/5 题各踩一个坑，
 // 而且修 A 会踩坏 B。改成「整屏截图直接交给视觉模型，它自己找题目」。
 //
 // 真机三题实测（都是之前踩过坑的）：
 //   第5题(多选) 11258ms type=multi  stem完整 opts=4 indices[0,1] ✓
 //   第10题(单选) 3080ms type=single stem完整 opts=4 indices[1]   ✓
 //   第7题(单选) 15449ms type=single stem完整 opts=4 indices[1]   ✓
-// 而且 OCR 的错字在视觉版里全都没有：
-//   「第十五个五年」OCR 读成「第十五人五年」
-//   「劳动收入」OCR 读成「劳动」，还漏掉「额」「而当」
+// 而且旧文本路径的错字在视觉版里全都没有：
+//   「第十五个五年」旧路径读成「第十五人五年」
+//   「劳动收入」旧路径读成「劳动」，还漏掉「额」「而当」
 const { __test_parseVisionFull: parseVisionFull } = await import('./answer-server.mjs');
 
 t('视觉：正常 JSON 解析', () => {
@@ -356,14 +256,21 @@ t('视觉：非 JSON 返回要拒绝', () => {
   assert.equal(r.ok, false);
 });
 
-t('answer-server 里视觉主路径在 OCR 之前', () => {
+t('answer-server 里视觉是唯一读图路径（OCR 已删）', () => {
   const vAt = src.indexOf('VISION_MODE');
-  const ocrAt = src.indexOf('const o = await ocrImageEx(image)');
-  assert.ok(vAt > 0 && ocrAt > 0, '两处都必须存在');
-  assert.ok(vAt < ocrAt, '视觉主路径必须早于 OCR —— 否则先花 5s OCR 再走视觉，白等');
+  assert.ok(vAt > 0, '视觉主路径必须存在');
+  // OCR 链路已彻底移除：不该再有任何 OCR 服务调用 / 分流函数
+  assert.ok(!src.includes('ocrImage'), '不该再有 ocrImage / ocrImageEx');
+  assert.ok(!src.includes('cleanOcrText'), '不该再有 cleanOcrText');
+  assert.ok(!src.includes('function shouldUseVision'), '不该再有 shouldUseVision 分流');
+  assert.ok(!src.includes('OCR_URL'), '不该再有 OCR_URL');
+  assert.ok(!src.includes('18890'), '不该再有 OCR 服务端口');
+  // 图片题分流判据必须是「有原图就走视觉」
+  assert.ok(src.includes('const useVision = !!imageForVision;'),
+    '图片题必须无条件走视觉，不能再按汉字数分流');
 });
 
-t('vision=only 失败时不退回 OCR', () => {
+t('vision=only 失败时不退回任何东西', () => {
   const i = src.indexOf("visionMode === 'only'");
   assert.ok(i > 0, '必须有 only 的专门分支');
   const seg = src.slice(i, i + 400);
@@ -371,9 +278,9 @@ t('vision=only 失败时不退回 OCR', () => {
 });
 
 console.log('\n=== 13. 视觉默认开启（air 反馈第 1 题又只读到 2 选项）===');
-// 上一版把 VISION_MODE 默认设成 off，结果用户按 Vol+×2（fast）走的还是 OCR，
+// 上一版把 VISION_MODE 默认设成 off，结果用户按 Vol+×2（fast）走的还是文本路径，
 // 以为已经换成视觉了，实际照样踩「只读到 2 个选项」。实测第 1 题：
-//   OCR 路径  5142ms  opts=2（C/D 丢失）  source=none 只有警告
+//   文本路径  5142ms  opts=2（C/D 丢失）  source=none 只有警告
 //   视觉路径  5245ms  opts=4 齐全          source=vision 答出 A+B+C
 // 延迟几乎一样，没有理由不选准的那个。所以默认改成 first。
 
@@ -398,8 +305,8 @@ t('manager 把 visionMode 传给子进程', async () => {
 });
 
 t('视觉解析失败要重试一次', () => {
-  // 退回 OCR 的代价很大（第 1 题 OCR 只读到 2 选项，直接答不了），
-  // 而视觉重试一次通常就对了。多花 5s 换一个能用的答案划算。
+  // 模型偶尔返回带解释的文本而不是纯 JSON，重试一次通常就对了。
+  // 多花 5s 换一个能用的答案划算。
   //
   // 现在有两条视觉路径（多题/单题），两条都必须有重试。
   const hits = [...src.matchAll(/第一次解析失败/g)].map((m) => m.index);
@@ -417,17 +324,55 @@ t('视觉解析失败要重试一次', () => {
 });
 
 t('fast 档走视觉时用快模型', () => {
-  // 视觉慢主要是模型端推理，mmodel 比 dfmodel 快 1~2s，这个任务上效果没差别
+  // 视觉慢主要是模型端推理，mmodel 比 dfmodel 快 1~2s，这个任务上效果没差别。
+  //
+  // 2026-12-09 改：视觉不再直接调 qoderChat，而是走 routeChat（workbuddy
+  // 优先 → qoder 兜底）。所以断言要分成两处：
+  //   · 视觉函数本身必须把 fast 标志传下去
+  //   · routeChat 内部按 fast 选 qoder 的快模型
   const i = src.indexOf('async function engineQoderVisionFull');
   const seg = src.slice(i, i + 2200);
-  assert.ok(seg.includes('QODER_FAST_MODEL'), 'fast 档必须能换快模型');
-  assert.ok(seg.includes('reasoningEffort'), 'fast 档必须能降思考深度');
+  assert.ok(seg.includes('fast,'), '视觉函数必须把 fast 传给 routeChat');
+  assert.ok(seg.includes('routeChat('), '视觉函数必须走 routeChat');
+
+  const ri = src.indexOf('async function routeChat');
+  const rseg = src.slice(ri, ri + 3000);
+  assert.ok(rseg.includes('QODER_FAST_MODEL'), 'routeChat 必须按 fast 换快模型');
+  assert.ok(rseg.includes('reasoningEffort'), 'routeChat 必须按 fast 降思考深度');
+});
+
+t('引擎路由：workbuddy 优先，qoder 兜底', () => {
+  // 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+  const ri = src.indexOf('async function routeChat');
+  const rseg = src.slice(ri, ri + 3000);
+  assert.ok(rseg.includes('workbuddyChat('), '必须先试 workbuddy');
+  assert.ok(rseg.includes('qoderChat('), '必须兜底 qoder');
+  // 顺序：workbuddy 必须在 qoder 之前
+  assert.ok(rseg.indexOf('workbuddyChat(') < rseg.indexOf('qoderChat('),
+    'workbuddy 必须排在 qoder 之前');
+  // 默认模型 hy3
+  assert.ok(rseg.includes("|| 'hy3'"), '默认模型必须是 hy3');
+  // 主动取消不降级（换引擎重试只会让用户多等一倍）
+  assert.ok(/请求被取消|aborted/.test(rseg), '主动取消不能降级重试');
+  // 两个通道都挂时要把原因都报出来
+  assert.ok(rseg.includes('qoder 也不可用'), '双通道都挂要报两个原因');
+});
+
+t('视觉门槛看「有没有 AI 引擎」而不是 engineMode===qoder', () => {
+  // qoder 额度用完时不能再降级 heuristic —— workbuddy 还能用
+  assert.ok(src.includes('const hasAiEngine'), '必须有 hasAiEngine');
+  assert.ok(src.includes('workbuddyAvailable(process.env.WORKBUDDY_REGION'),
+    'hasAiEngine 要查 workbuddy');
+  assert.ok(src.includes('qoderAvailable(\'cn\')'), 'hasAiEngine 要查 qoder');
+  // 视觉分支的门槛已经换掉
+  assert.ok(!src.includes("engineMode === 'qoder' || engineMode === 'auto'"),
+    '旧的 engineMode 门槛必须换掉');
 });
 
 console.log('\n=== 14. 非题目页必须拒绝（真机踩到）===');
 // 真机踩到：zygote 重启后回到桌面，Vol+ 单击触发的识别把桌面天气组件
 // 当成题目，浮层贴出一大段天气 JSON（{"天气":{"地区":"鹿邑县",...}}），
-// 还标着 "AI · unknown"。视觉主路径绕过了 OCR 路径的 structured.ok 闸门，
+// 还标着 "AI · unknown"。视觉主路径绕过了文本路径的 structured.ok 闸门，
 // 「这一屏是不是题目页」就没人管了。
 
 t('视觉：桌面内容判为非题目页', () => {
@@ -511,7 +456,8 @@ t('题目页判据：不能靠选项形状（会放过聊天列表）', () => {
 
 t('非题目页判定在选项校验之前', () => {
   // 顺序很关键：非题目页通常只凑出 0~1 个选项，如果先判选项数，
-  // 会命中「选项不足」然后退回 OCR —— 而 OCR 读同一张图照样凑垃圾。
+  // 会命中「选项不足」然后被当成能答的题 —— 而文本引擎拿同样的
+  // 垃圾照样能凑出答案，最后还是答一段没意义的内容。
   const i = src.indexOf('notQuestion: true');
   const j = src.indexOf('视觉只读到');
   assert.ok(i > 0 && j > 0);
@@ -531,8 +477,8 @@ t('非题目页：force=false 直接回 none，force=true 继续尝试', () => {
   // review 2026-11-30（S7）：用户主动按了 Vol+，模型说没题就一票否决
   // 会让用户按了等于没按。force 时必须继续往下走。
   assert.ok(seg.includes('if (force)'), 'force 时要分支处理');
-  assert.ok(/force[^;]{0,80}继续走 OCR/s.test(seg) || seg.includes('继续走 OCR'),
-    'force 时要继续走 OCR');
+  assert.ok(/force[^;]{0,80}继续走 solve\(\)/s.test(seg) || seg.includes('继续走 solve()'),
+    'force 时要继续走单题视觉 / solve()');
 });
 
 console.log('\n=== 15. 多题识别（滚动式考试页）===');

@@ -956,10 +956,9 @@ ok('响应头已发出时不再 writeHead', () => {
 ok('错误原因被收集并区分呈现', () => {
   const srv = readFileSync(new URL('./answer-server.mjs', import.meta.url), 'utf8');
   ok('有 visionErrors 收集', srv.includes('const visionErrors = []'));
-  // 三条路径都要往里记
+  // 两条视觉路径都要往里记（OCR 兜底已随 OCR 服务一起删除）
   ok('vision-multi 记错误', srv.includes('visionErrors.push(`vision-multi:'));
   ok('vision-first 记错误', srv.includes('visionErrors.push(`vision-first:'));
-  ok('ocr 记错误', srv.includes('visionErrors.push(`ocr:'));
   // source=none + 有错误 → 降级成 error，文案点明「不是没有题目」
   ok('none+错误 降级为 error', srv.includes("source = 'error'"));
   ok('文案点明不是没有题目', srv.includes('引擎错误（不是「没有题目」）'));

@@ -57,26 +57,26 @@ const DEFAULT_CONFIG = {
   qoderPat: '',             // 留空 = 用 ~/.dsh/.qoder-accounts.cn.json
   qoderRegion: 'cn',        // cn | global
   timeoutMs: 20000,
-  // 图片题视觉兜底：OCR 读不出题干时把原图直接交给视觉模型
-  vision: true,             // false = 只走 OCR，不调视觉模型
+  // 图片题视觉：题干在图里、a11y 读不到时，把原图直接交给视觉模型
+  vision: true,             // false = 不调视觉模型，只走 a11y 文本路径
   vlModel: '',              // 留空 = 用 qoderModel；实测 dfmodel/gmodel_latest/mmodel 都支持看图
-  visionMinHan: 8,          // OCR 有效汉字低于这个数就判为「读不出题干」
+  visionMinHan: 8,          // 历史遗留：原 shouldUseVision 的「有效汉字不足」阈值，现在视觉是唯一路径不再分流
   visionTimeoutMs: 90000,
   // 视觉主路径：整屏截图直接交给模型，由它自己找题目/选项/题型。
   //
-  //   'off'   OCR 优先，OCR 判不出才走视觉
-  //   'first' （默认）视觉优先，失败才退回 OCR
-  //   'only'  只走视觉，不碰 OCR
+  //   'off'   不走整屏视觉，直接进 solve() 的 a11y 文本路径
+  //   'first' （默认）视觉优先，失败才退回文本路径
+  //   'only'  只走视觉，不退回文本
   //
-  // 为什么默认从 off 改成 first（2026-11-26，air 反馈第 1 题又只读到 2 选项）：
-  //   默认 off 意味着 Vol+×2（fast）走的还是 OCR，用户以为已经换成视觉了，
+  // 为什么默认是 first（2026-11-26，air 反馈第 1 题又只读到 2 选项）：
+  //   默认 off 意味着 Vol+×2（fast）走的还是文本路径，用户以为已经换成视觉了，
   //   结果照样踩「只读到 2 个选项」。实测第 1 题：
-  //     OCR 路径  5142ms  opts=2（C/D 丢失）  source=none 只有警告
+  //     文本路径  5142ms  opts=2（C/D 丢失）  source=none 只有警告
   //     视觉路径  5245ms  opts=4 齐全          source=vision 答出 A+B+C
   //   延迟几乎一样（5.1s vs 5.2s），没有理由不选准的那个。
   //
-  // 视觉慢主要体现在长题干（第 7 题 15.4s），短题和 OCR 打平。
-  // 而 OCR 一旦漏选项就是直接答不了，代价比多等几秒大得多。
+  // 视觉慢主要体现在长题干（第 7 题 15.4s），短题和文本路径打平。
+  // 而文本路径一旦漏选项就是直接答不了，代价比多等几秒大得多。
   visionMode: 'first',
   // OpenAI 兼容 API
   openaiBase: '',

@@ -11,7 +11,7 @@
 │  手机 (Android 17)       │ ◄──────────────────────────────────► │  PC (Node.js)             │
 │                          │           HTTP 127.0.0.1:18888      │  answer-server.mjs        │
 │  answer-app (a11y 服务)  │                                      │  ├ answer-core.mjs 解析器  │
-│  ├ ReaderService 读题    │                                      │  ├ engine-qoder 真模型     │
+│  ├ ReaderService 读题    │                                      │  ├ engine-workbuddy 真模型 │
 │  ├ AnswerOverlay 浮层    │                                      │  ├ engine-heuristic 兜底  │
 │  └（可选 SKIP 模块）     │                                      │  └ answer-cache 题库缓存  │
 └─────────────────────────┘                                      └──────────────────────────┘
@@ -46,16 +46,16 @@
 
 | 文件 | 作用 |
 |---|---|
-| `start.cmd` | **一键启动**：查 Node/Python → 起 OCR `:18890` → 起 manager `:18889` → POST `/api/start` 拉起 `:18888` → `adb reverse` → 开浏览器 |
-| `stop.cmd` | 按端口杀 18888/18889/18890 |
+| `start.cmd` | **一键启动**：查 Node → 起 manager `:18889` → POST `/api/start` 拉起 `:18888` → `adb reverse` → 开浏览器 |
+| `stop.cmd` | 按端口杀 18888/18889（18890 是老版本 OCR 遗留，一并清） |
 | `start-manager.cmd` | 只起管理页（不起答题服务） |
 | `server/manager.mjs` | 管理页后端，303 行。路由 `/api/status`、`/api/network`、`/api/config`、`/api/start`、`/api/stop`、`/api/logs` |
 | `server/index.html` | 管理页前端，单文件 294 行（无框架、无外链） |
 | `server/answer-server.mjs` | 答题服务主体 |
 | `server/answer-core.mjs` | 解析器（题干/选项/题型抽取） |
 | `server/answer-cache.mjs` | SQLite 题库（`node:sqlite`） |
-| `server/engine-qoder.mjs` | DSH/qoder 上游 |
-| `server/ocr_server.py` | RapidOCR 服务（`:18890`） |
+| `server/engine-workbuddy.mjs` | DSH/workbuddy 上游（**优先**，hy3 免费） |
+| `server/engine-qoder.mjs` | DSH/qoder 上游（兜底） |
 | `app/build.ps1` | 编译两个 APK |
 | `xposed/build-module.ps1` | 编译 LSPosed 模块 |
 
@@ -104,7 +104,8 @@ powershell -ExecutionPolicy Bypass -File xposed\build-module.ps1
 **http://127.0.0.1:18889**。页面能做的：
 
 - **启停打包好的答题服务**（`answer-server.mjs`）：一键 start / stop，实时显示 PID、运行状态与日志
-- **引擎切换**：`auto`（DSH 优先+兜底）/ `qoder`（DSH 接口）/ `openai`（任意兼容 API）/ `heuristic` / `echo`
+- **引擎切换**：`auto`（默认，workbuddy→qoder 自动路由）/ `workbuddy` / `qoder` / `openai`（任意兼容 API）/ `heuristic` / `echo`
+- **引擎路由（2026-12-09）**：每次调用按 **workbuddy 国际版 hy3（免费）→ qoder** 顺序试。额度耗尽自动换通道，不用手动切换 —— 额度是运行时才耗尽的，启动时锁死引擎会让服务一直撞 403。
 - **接口配置**：
   - DSH/qoder：区域（cn/global）、模型 key、PAT（留空自动读 `~/.dsh/.qoder-accounts.cn.json`）
   - OpenAI 兼容 API：Base URL / Key / 模型名，可一键拉取 DSH 模型列表
@@ -153,10 +154,8 @@ powershell -ExecutionPolicy Bypass -File xposed\build-module.ps1
      - 实测日志：`[VolKey] Vol+ tap #1 overlay=true → volume restored → single (overlay on)
        -> fast scan → broadcast sent: fast`。
 
-3. **图片题 OCR 兜底**：a11y 重试耗尽仍读不到时，root `screencap` → base64 → `POST /answer{image}`
-   → PC 端 Python RapidOCR（`server/ocr_server.py`，`127.0.0.1:18890`）识别成文字进同一条解析管线。
-   实测端到端 2.9s 返回答案。开启方式：先 `python server/ocr_server.py`，
-   answer-server 通过 `OCR_URL` 环境变量找它（默认 `http://127.0.0.1:18890/ocr`，设为空关闭）。
+3. **图片题**：a11y 重试耗尽仍读不到题干时，root `screencap` → base64 → `POST /answer{image}`，
+   **整屏截图直接交给视觉模型读图**（OCR 已于 2026-12-09 移除，air：「ocr效果太差，以后直接走ai自己识别图片」）。
 
 > OCR 依赖：`pip install rapidocr_onnxruntime`（已在本机 Python 3.13 验证）。
 
@@ -318,7 +317,6 @@ USB `adb reverse` 只适合同机调试。异地场景改成**手机直连 PC �
 | # | 做什么 | 命令 / 操作 | 验收 |
 |---|---|---|---|
 | 1 | 装 Node ≥ 20 | https://nodejs.org | `node -v` |
-| 2 | 装 Python + OCR 依赖 | `pip install rapidocr_onnxruntime` | `python -c "import rapidocr_onnxruntime"` 无报错 |
 | 3 | 手机开 USB 调试 + root | 开发者选项 → USB 调试 | `adb devices` 看到设备 |
 | 4 | 装 LSPosed（Zygisk 版） | Magisk / KernelSU 里刷 | 管理器能打开 |
 | 5 | 编译并装 app | `powershell -File app\build.ps1`<br>`adb install -r app\build\answer-app\signed.apk` | `adb shell pm list packages \| grep mpprobe` |
@@ -359,8 +357,6 @@ start.cmd
 | 步骤 | 动作 | 失败时的影响 |
 |---|---|---|
 | 1 | 查 Node | 直接退出 |
-| 2 | 查 Python | OCR 不可用，图片题退回视觉模型 |
-| 3 | 起 OCR `:18890` | 同上 |
 | 4 | 起 manager `:18889` + 校正 `bind=0.0.0.0` | 手机 WiFi 连不上 |
 | 5 | 起 answer `:18888` | 全链路不通 |
 | 6 | `adb reverse tcp:18888` | 只能走 WiFi，不能走 USB |
@@ -423,7 +419,7 @@ adb logcat -d | grep VolKey
 | 一屏 3 题只答出 2 题 | 填空/简答被「必须 ≥2 选项」判成非题目（已修，2026-11-30） | `parseVisionFull` 对 `type=blank/short` 只要求题干非空 |
 | 判断题被丢掉（一屏 2 题只答 1 题） | 判断题是陈述句，疑问词判据全不命中（已修，2026-11-30） | 加 `isJudgeShape`：type=judge + 2 选项 + 1 下标 |
 | 引擎 401/403 时显示「未识别到题目」 | 三层兜底各自只 warn，source=none 文案统一（已修，2026-11-30） | 收集 `visionErrors`，有错误就降级成 `source=error` 并列出具体原因 |
-| 按了 Vol+ 却返回「这一屏没有题目」 | 模型说没题就一票否决，用户按了等于没按（已修，2026-11-30） | `force=true` 时不否决，继续走单题视觉 → OCR |
+| 按了 Vol+ 却返回「这一屏没有题目」 | 模型说没题就一票否决，用户按了等于没按（已修，2026-11-30） | `force=true` 时不否决，继续走单题视觉 |
 | 浮层显示 `{}` 或 `{"error":"..."}` | 模型对非题目页回空/错误对象，`renderAnswer` 渲染成字面量（已修，2026-11-30） | `isPlaceholderAnswer()` 在三处拦截 |
 | 同一屏反复识别，每次都等 4~8 秒 | 视觉答案从不入缓存 —— 题干是模型读的，调模型前不知道键（已修，2026-11-30） | 整屏图片缓存（md5 键，LRU 40 条 / TTL 10 分钟）+ 多题逐题入题库缓存；force 时跳过 |
 | 慢请求时服务端连烧 540 秒图 token | 每层 90s，最多串行 6 次，手机端 90s 就断了（已修，2026-12-09） | 请求级总预算 `ANSWER_REQUEST_BUDGET_MS`（视觉 75s / 文本 40s），`withBudget` 包所有视觉调用 |

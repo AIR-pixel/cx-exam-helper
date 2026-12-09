@@ -1,5 +1,15 @@
 @echo off
-chcp 65001 >nul
+rem ©¤©¤ ±àÂë£¨2026-12-09 air ·´À¡¡¸Æô¶¯¹ı³ÌÖĞ»áÓĞÂÒÂë¡¹£©©¤©¤
+rem
+rem Á½¸ö¿ÓÍ¬Ê±´æÔÚ²Å»áÂÒÂë£º
+rem   1. ĞĞÎ²±ØĞëÊÇ CRLF ¡ª¡ª LF »áÈÃÕûĞĞ±»ÇĞËé£¬Êµ²â±¨
+rem      'tle' is not recognized£¨title ±»½Ø¶Ï£©¡£
+rem   2. ±àÂë±ØĞëÊÇ GBK(936)£¬²»ÄÜÓĞ chcp 65001 ¡ª¡ª
+rem      UTF-8 ÎŞ BOM Ê± cmd °´ GBK ¶Á£¬ÖĞÎÄÈ«ÂÒÂë£»
+rem      UTF-8 ´ø BOM Ê±ºóĞøÖĞÎÄĞĞÈÔ±»Îó½âÎö³ÉÃüÁî¡£
+rem
+rem ÓÃ write/edit ¸ÄÍêÕâ¸öÎÄ¼şºó£¬Ò»¶¨ÒªÅÜ£º
+rem   powershell -ExecutionPolicy Bypass -File scripts\fix-cmd-encoding.ps1
 title cx-exam-helper
 cd /d "%~dp0"
 
@@ -14,47 +24,28 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-for /f "tokens=*" %%v in ('node -v') do echo [1/6] Node %%v
+for /f "tokens=*" %%v in ('node -v') do echo [1/4] Node %%v
 
-set "PY="
-where py >nul 2>nul && set "PY=py -3"
-if not defined PY where python >nul 2>nul && set "PY=python"
-if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
-if defined PY (
-  echo [2/6] Python OK
-) else (
-  echo [2/6] WARN: Python not found, image OCR disabled
-)
-
-if defined PY (
-  powershell -NoProfile -Command "try{(Invoke-RestMethod 'http://127.0.0.1:18890/health' -TimeoutSec 2)|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
-  if errorlevel 1 (
-    echo [3/6] starting OCR service :18890 ...
-    rem å¼•å·åµŒå¥—ï¼š%PY% å¯èƒ½æ˜¯ "py -3"ï¼ˆå«ç©ºæ ¼ï¼‰ï¼Œç›´æ¥å¡è¿› cmd /c "..." ä¼šè®©å†…å±‚å¼•å·
-    rem æå‰é—­åˆï¼Œå®é™…æ‰§è¡Œå˜æˆ `py -3 ` + ç©ºè·¯å¾„ã€‚æ”¹æˆå…ˆ cd å†è£¸è·‘æ–‡ä»¶åã€‚
-    start "cx-ocr" /min cmd /c "cd /d "%~dp0server" && %PY% ocr_server.py"
-    timeout /t 8 /nobreak >nul
-    powershell -NoProfile -Command "try{(Invoke-RestMethod 'http://127.0.0.1:18890/health' -TimeoutSec 3)|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
-    if errorlevel 1 (
-      echo     WARN: OCR service did not come up. Image questions will fall back to vision model.
-    ) else (
-      echo     OCR OK ^(RapidOCR, local^)
-    )
-  ) else (
-    echo [3/6] OCR service already running
-  )
-) else (
-  echo [3/6] OCR skipped - install: pip install rapidocr_onnxruntime
-)
+rem ©¤©¤ OCR ÒÑÒÆ³ı£¨2026-12-09 air ¾ö¶¨£©©¤©¤
+rem
+rem air£º¡¸ocrĞ§¹ûÌ«²î£¬ÒÔºóÖ±½Ó×ßai×Ô¼ºÊ¶±ğÍ¼Æ¬£¬¿ÉÒÔ°ÑocrÉ¾µôÁË¡¹
+rem
+rem Ô­ [2/6][3/6] Á½²½ÊÇÌ½²â Python + Æğ ocr_server.py(:18890)¡£
+rem ÏÖÔÚÕû¸ö OCR Á´Â·ÒÑ´Ó·şÎñ¶ËÉ¾µô£¬Í¼Æ¬ÌâÒ»ÂÉ½»¸øÊÓ¾õÄ£ĞÍ×Ô¼º¿´Í¼¡£
+rem ÏàÓ¦µØ£º
+rem   ¡¤ server/ocr_server.py ÒÑÉ¾³ı
+rem   ¡¤ answer-server.mjs ²»ÔÙÓĞ ocrImageEx / OCR_URL / cleanOcrText
+rem   ¡¤ manager.mjs ²»ÔÙÌ½²â 18890
+rem   ¡¤ ²½Öè±àºÅ´Ó 7 ²½ÊÕÁ²µ½ 4 ²½
 
 rem --- manager: reuse if already running (a second one would fail to bind) ---
 powershell -NoProfile -Command "try{(Invoke-RestMethod 'http://127.0.0.1:18889/api/status' -TimeoutSec 2)|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
 if errorlevel 1 (
-  echo [4/6] starting manager :18889 ...
+  echo [2/4] starting manager :18889 ...
   start "cx-manager" /min cmd /c "node "%~dp0server\manager.mjs""
   timeout /t 6 /nobreak >nul
 ) else (
-  echo [4/6] manager already running
+  echo [2/4] manager already running
 )
 
 powershell -NoProfile -Command "try{(Invoke-RestMethod 'http://127.0.0.1:18889/api/status' -TimeoutSec 3)|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
@@ -66,34 +57,32 @@ if errorlevel 1 (
 )
 echo     manager OK
 
-rem --- qoder æ’ä»¶ä¾èµ–è‡ªæ£€ ------------------------------------------------
+rem --- ÒıÇæ²å¼şÒÀÀµ×Ô¼ì ------------------------------------------------
 rem
-rem engine-qoder.mjs ç›´æ¥ import æ’ä»¶çš„å†…éƒ¨æ¨¡å— host-heartbeat-<hash>.jsï¼Œ
-rem è€Œé‚£ä¸ªæ¨¡å— import äº†åå‡ ä¸ª @deepseek-ai/* åŒ… â€”â€” åœ¨ DSH é‡Œæ˜¯
-rem peerDependencyï¼ˆå®¿ä¸»è¿›ç¨‹æä¾›ï¼‰ï¼Œæ’ä»¶è‡ªå·±çš„ node_modules é‡Œæ²¡æœ‰ã€‚
+rem engine-workbuddy.mjs / engine-qoder.mjs Ö±½Ó import ²å¼şµÄÄÚ²¿Ä£¿é
+rem host-heartbeat-<hash>.js£¬¶øÄÇ¸öÄ£¿é import ÁËÊ®¼¸¸ö @deepseek-ai/* °ü ¡ª¡ª
+rem ÔÚ DSH ÀïÊÇ peerDependency£¨ËŞÖ÷½ø³ÌÌá¹©£©£¬²å¼ş×Ô¼ºµÄ node_modules ÀïÃ»ÓĞ¡£
 rem
-rem æˆ‘ä»¬ä»ç‹¬ç«‹ Node è¿›ç¨‹ import å®ƒï¼Œå®¿ä¸»ä¸å­˜åœ¨ï¼Œäºæ˜¯ï¼š
+rem ÎÒÃÇ´Ó¶ÀÁ¢ Node ½ø³Ì import Ëü£¬ËŞÖ÷²»´æÔÚ£¬ÓÚÊÇ£º
 rem   Cannot find package '@deepseek-ai/dsh-atomic-write'
-rem   â†’ è§†è§‰è·¯å¾„æ•´ä¸ªå¤±è´¥ â†’ é€€å› OCR â†’ OCR ä¹Ÿè¶…æ—¶
-rem   â†’ æµ®å±‚æ˜¾ç¤ºã€Œè¿™ä¸€å±æ²¡æœ‰æ–‡å­—ï¼Œå›¾ç‰‡é¢˜éœ€è¦ OCR æœåŠ¡ï¼ˆæœªé…ç½®ï¼‰ã€
+rem   ¡ú Õû¸öÊÓ¾õÂ·¾¶Ê§°Ü ¡ú ¸¡²ãÏÔÊ¾¡¸ÒıÇæ´íÎó¡¹
 rem
-rem 2026-11-27 è¸©åˆ°ã€‚é‚£ä¸ªæç¤ºæå…·è¯¯å¯¼æ€§ï¼šçœŸå®åŸå› æ˜¯æ¨¡å‹å‹æ ¹æ²¡è¢«è°ƒç”¨ã€‚
-rem å‡çº§ DSH åä¸€å®šä¼šå†çŠ¯ï¼ˆasar å†…å®¹å˜äº†ï¼‰ï¼Œæ‰€ä»¥æ¯æ¬¡å¯åŠ¨éƒ½è‡ªæ£€ä¸€æ¬¡ã€‚
-rem è„šæœ¬å¹‚ç­‰ï¼Œç¼ºçš„æ‰æŠ½ï¼Œå·²å­˜åœ¨çš„è·³è¿‡ã€‚
+rem 2026-11-27 ²Èµ½¡£Éı¼¶ DSH ºóÒ»¶¨»áÔÙ·¸£¨asar ÄÚÈİ±äÁË£©£¬
+rem ËùÒÔÃ¿´ÎÆô¶¯¶¼×Ô¼ìÒ»´Î¡£½Å±¾ÃİµÈ£¬È±µÄ²Å³é£¬ÒÑ´æÔÚµÄÌø¹ı¡£
 if exist "%~dp0scripts\fix-qoder-deps.ps1" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\fix-qoder-deps.ps1" >nul 2>nul
   if errorlevel 1 (
-    echo     WARN: qoder deps check failed ^(vision may fall back to OCR^)
+    echo     WARN: engine plugin deps check failed
   ) else (
-    echo     qoder deps OK
+    echo     engine plugin deps OK
   )
 )
 
-rem --- å¼ºåˆ¶æŠŠ bind æ ¡æ­£æˆ 0.0.0.0 ---------------------------------------
-rem manager çš„å†…å­˜é…ç½®å¯èƒ½è¿˜ç•™ç€æ—§å€¼ï¼ˆç£ç›˜æ”¹äº†å®ƒä¸é‡è¯»ï¼‰ï¼Œå¯åŠ¨å‡ºæ¥çš„
-rem answer-server å°±åªç»‘ 127.0.0.1ï¼Œæ‰‹æœºèµ° WiFi å¿…ç„¶ã€Œè¿æ¥å¤±è´¥ã€ã€‚
-rem 2026-11-26 è¸©åˆ°ï¼šconfig.json å†™ç€ 0.0.0.0ï¼Œå®é™…ç›‘å¬å´æ˜¯ 127.0.0.1ã€‚
-rem è¿™é‡Œæ¯æ¬¡å¯åŠ¨éƒ½å¹‚ç­‰åœ°æ¨ä¸€æ¬¡ï¼Œä¿è¯é…ç½®å’Œè¿è¡ŒçŠ¶æ€ä¸€è‡´ã€‚
+rem --- Ç¿ÖÆ°Ñ bind Ğ£Õı³É 0.0.0.0 ---------------------------------------
+rem manager µÄÄÚ´æÅäÖÃ¿ÉÄÜ»¹Áô×Å¾ÉÖµ£¨´ÅÅÌ¸ÄÁËËü²»ÖØ¶Á£©£¬Æô¶¯³öÀ´µÄ
+rem answer-server ¾ÍÖ»°ó 127.0.0.1£¬ÊÖ»ú×ß WiFi ±ØÈ»¡¸Á¬½ÓÊ§°Ü¡¹¡£
+rem 2026-11-26 ²Èµ½£ºconfig.json Ğ´×Å 0.0.0.0£¬Êµ¼Ê¼àÌıÈ´ÊÇ 127.0.0.1¡£
+rem ÕâÀïÃ¿´ÎÆô¶¯¶¼ÃİµÈµØÍÆÒ»´Î£¬±£Ö¤ÅäÖÃºÍÔËĞĞ×´Ì¬Ò»ÖÂ¡£
 powershell -NoProfile -Command ^
   "try{$c=Invoke-RestMethod 'http://127.0.0.1:18889/api/config' -TimeoutSec 3;" ^
   "if($c.bind -ne '0.0.0.0'){Invoke-RestMethod 'http://127.0.0.1:18889/api/config' -Method Post -Body (@{bind='0.0.0.0'}|ConvertTo-Json) -ContentType 'application/json' -TimeoutSec 5|Out-Null; Write-Host '    bind corrected to 0.0.0.0'}" ^
@@ -102,7 +91,7 @@ powershell -NoProfile -Command ^
 rem --- answer service: skip POST /api/start if already listening ---
 powershell -NoProfile -Command "try{(Invoke-RestMethod 'http://127.0.0.1:18888/health' -TimeoutSec 2)|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
 if errorlevel 1 (
-  echo [5/6] starting answer service :18888 ...
+  echo [3/4] starting answer service :18888 ...
   powershell -NoProfile -Command "try{Invoke-RestMethod 'http://127.0.0.1:18889/api/start' -Method Post -TimeoutSec 30|Out-Null; exit 0}catch{exit 1}" >nul 2>nul
   if errorlevel 1 (
     echo     WARN: answer service failed to start
@@ -110,43 +99,43 @@ if errorlevel 1 (
     echo     answer OK
   )
 ) else (
-  echo [5/6] answer service already running
+  echo [3/4] answer service already running
 )
 
 where adb >nul 2>nul
 if errorlevel 1 (
-  echo [6/7] WARN: adb not found, skip USB forward
+  echo [4/4] WARN: adb not found, skip USB forward
 ) else (
   adb reverse tcp:18888 tcp:18888 >nul 2>nul
   if errorlevel 1 (
-    echo [6/7] WARN: adb reverse failed
+    echo [4/4] WARN: adb reverse failed
   ) else (
-    echo [6/7] USB forward ready tcp:18888
+    echo [4/4] USB forward ready tcp:18888
   )
 )
 
-rem â”€â”€ [7/7] å‡†å¤‡è·¨è¿›ç¨‹çŠ¶æ€æ–‡ä»¶ â”€â”€
+rem ©¤©¤ ×¼±¸¿ç½ø³Ì×´Ì¬ÎÄ¼ş ©¤©¤
 rem
-rem Vol+ å•å‡»è¦åˆ¤æ–­ã€Œæµ®å±‚æ˜¯å¦å­˜åœ¨ã€æ‰å†³å®šè§¦å‘è¯†åˆ«è¿˜æ˜¯è°ƒéŸ³é‡ã€‚
-rem åˆ¤æ–­åœ¨ Xposed æ¨¡å—ï¼ˆsystem_serverï¼‰é‡Œåšï¼Œè€Œå®ƒè¯»ä¸äº† app ç§æœ‰ç›®å½•
-rem ï¼ˆSELinux app_data_file æ‹’ç»ï¼‰ã€‚æ‰€ä»¥ app æŠŠçŠ¶æ€å†™åˆ° /data/local/tmpï¼Œ
-rem é‚£é‡Œæ˜¯ shell_data_fileï¼Œsystem_server å¯è¯»ã€‚
+rem Vol+ µ¥»÷ÒªÅĞ¶Ï¡¸¸¡²ãÊÇ·ñ´æÔÚ¡¹²Å¾ö¶¨´¥·¢Ê¶±ğ»¹ÊÇµ÷ÒôÁ¿¡£
+rem ÅĞ¶ÏÔÚ Xposed Ä£¿é£¨system_server£©Àï×ö£¬¶øËü¶Á²»ÁË app Ë½ÓĞÄ¿Â¼
+rem £¨SELinux app_data_file ¾Ü¾ø£©¡£ËùÒÔ app °Ñ×´Ì¬Ğ´µ½ /data/local/tmp£¬
+rem ÄÇÀïÊÇ shell_data_file£¬system_server ¿É¶Á¡£
 rem
-rem ä½† /data/local/tmp ç›®å½•æœ¬èº«æ˜¯ drwxrwx--xï¼ˆåªæœ‰ shell èƒ½å†™ï¼‰ï¼Œ
-rem app çš„ uid ä¸åœ¨å…¶ä¸­ â€”â€” ç›´æ¥åˆ›å»ºæ–‡ä»¶ä¼š EACCESã€‚
-rem å®æµ‹ï¼šé¢„åˆ›å»º + chmod 666 ä¹‹å app å°±èƒ½å†™å…¥ï¼ˆå·²å­˜åœ¨çš„æ–‡ä»¶æƒé™å¤Ÿå³å¯ï¼‰ã€‚
+rem µ« /data/local/tmp Ä¿Â¼±¾ÉíÊÇ drwxrwx--x£¨Ö»ÓĞ shell ÄÜĞ´£©£¬
+rem app µÄ uid ²»ÔÚÆäÖĞ ¡ª¡ª Ö±½Ó´´½¨ÎÄ¼ş»á EACCES¡£
+rem Êµ²â£ºÔ¤´´½¨ + chmod 666 Ö®ºó app ¾ÍÄÜĞ´Èë£¨ÒÑ´æÔÚµÄÎÄ¼şÈ¨ÏŞ¹»¼´¿É£©¡£
 rem
-rem æ‰€ä»¥æ¯æ¬¡å¯åŠ¨éƒ½ç¡®ä¿è¿™ä¸ªæ–‡ä»¶å­˜åœ¨ä¸” 666ã€‚app æ—  root åšä¸åˆ°ï¼Œ
-rem å¿…é¡»åœ¨è¿™é‡Œç”¨ adb shell su ä»£åŠ³ã€‚
+rem ËùÒÔÃ¿´ÎÆô¶¯¶¼È·±£Õâ¸öÎÄ¼ş´æÔÚÇÒ 666¡£app ÎŞ root ×ö²»µ½£¬
+rem ±ØĞëÔÚÕâÀïÓÃ adb shell su ´úÀÍ¡£
 rem
-rem å¹‚ç­‰ï¼šæ–‡ä»¶å·²å­˜åœ¨æ—¶ chmod ä¸€ä¸‹å°±è¡Œï¼Œä¸ä¼šç ´åå½“å‰çŠ¶æ€ã€‚
+rem ÃİµÈ£ºÎÄ¼şÒÑ´æÔÚÊ± chmod Ò»ÏÂ¾ÍĞĞ£¬²»»áÆÆ»µµ±Ç°×´Ì¬¡£
 where adb >nul 2>nul
 if not errorlevel 1 (
   adb shell "su -c 'test -f /data/local/tmp/cx-ovstate || echo overlay=1 > /data/local/tmp/cx-ovstate; chmod 666 /data/local/tmp/cx-ovstate'" >nul 2>nul
   if errorlevel 1 (
-    echo [7/7] WARN: state file prep failed ^(Vol+ single may not work^)
+    echo      WARN: state file prep failed ^(Vol+ single may not work^)
   ) else (
-    echo [7/7] Vol+ state file ready
+    echo      Vol+ state file ready
   )
 )
 
@@ -154,14 +143,13 @@ echo.
 echo ============================================================
 echo   manager   http://127.0.0.1:18889
 echo   answer    http://127.0.0.1:18888/health
-echo   ocr       http://127.0.0.1:18890/health
 echo ------------------------------------------------------------
-rem ç›´æ¥æ‰“å°æ‰‹æœºè¯¥å¡«çš„å®Œæ•´ URLã€‚ä»¥å‰åªå†™ "LAN_IP:18888"ï¼Œç”¨æˆ·è¿˜å¾—
-rem è‡ªå·±å» IP åˆ—è¡¨é‡ŒæŒ‘ä¸€ä¸ª â€”â€” è€Œåˆ—è¡¨é‡Œæ··ç€ Tailscale/è™šæ‹Ÿç½‘å¡çš„
-rem 169.254.xï¼ŒæŒ‘é”™å°±æ˜¯ã€Œè¿æ¥å¤±è´¥ã€ï¼ˆ2026-11-26 è¸©åˆ°ï¼šæ‰‹æœº endpoint
-rem è¢«å¡«æˆ 169.254.83.107ï¼Œé‚£æ˜¯ Tailscale åœ°å€ï¼Œæ ¹æœ¬ä¸é€šï¼‰ã€‚
-rem åªæŒ‘çœŸå®çš„ç§æœ‰ç½‘æ®µï¼ˆ10./172.16-31./192.168.ï¼‰ï¼ŒTailscale çš„
-rem 100.64-127 å’Œé“¾è·¯æœ¬åœ° 169.254 ä¸€å¾‹æ’é™¤ã€‚
+rem Ö±½Ó´òÓ¡ÊÖ»ú¸ÃÌîµÄÍêÕû URL¡£ÒÔÇ°Ö»Ğ´ "LAN_IP:18888"£¬ÓÃ»§»¹µÃ
+rem ×Ô¼ºÈ¥ IP ÁĞ±íÀïÌôÒ»¸ö ¡ª¡ª ¶øÁĞ±íÀï»ì×Å Tailscale/ĞéÄâÍø¿¨µÄ
+rem 169.254.x£¬Ìô´í¾ÍÊÇ¡¸Á¬½ÓÊ§°Ü¡¹£¨2026-11-26 ²Èµ½£ºÊÖ»ú endpoint
+rem ±»Ìî³É 169.254.83.107£¬ÄÇÊÇ Tailscale µØÖ·£¬¸ù±¾²»Í¨£©¡£
+rem Ö»ÌôÕæÊµµÄË½ÓĞÍø¶Î£¨10./172.16-31./192.168.£©£¬Tailscale µÄ
+rem 100.64-127 ºÍÁ´Â·±¾µØ 169.254 Ò»ÂÉÅÅ³ı¡£
 echo   phone endpoint (copy this into the app):
 powershell -NoProfile -Command ^
   "$ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {" ^

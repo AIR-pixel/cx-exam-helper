@@ -1,62 +1,61 @@
 @echo off
-chcp 65001 >nul
-title cx-exam-helper æ‰‹æœºç«¯é€€å‡º
+title cx-exam-helper ÊÖ»ú¶ËÍË³ö
 cd /d "%~dp0"
 
 echo ============================================================
-echo   æ‰‹æœºç«¯å½»åº•é€€å‡ºï¼ˆä¸‰å±‚ï¼Œé€å±‚è¯´æ˜ï¼‰
+echo   ÊÖ»ú¶Ë³¹µ×ÍË³ö£¨Èı²ã£¬Öğ²ãËµÃ÷£©
 echo ============================================================
 echo.
-echo   å±‚ 1  a11y æœåŠ¡  â† è¯»å±ï¼Œå  CPU/RAM çš„å¤§å¤´
-echo   å±‚ 2  mpprobe è¿›ç¨‹ â† æ‰¿è½½æœåŠ¡ï¼Œforce-stop æ‰çœŸé€€
-echo   å±‚ 3  LSPosed éŸ³é‡é”® hook â† æŒ‚åœ¨ system_serverï¼Œè¦åœæ¨¡å—
+echo   ²ã 1  a11y ·şÎñ  ¡û ¶ÁÆÁ£¬Õ¼ CPU/RAM µÄ´óÍ·
+echo   ²ã 2  mpprobe ½ø³Ì ¡û ³ĞÔØ·şÎñ£¬force-stop ²ÅÕæÍË
+echo   ²ã 3  LSPosed ÒôÁ¿¼ü hook ¡û ¹ÒÔÚ system_server£¬ÒªÍ£Ä£¿é
 echo.
 
-set /p LEVEL=è¯·è¾“å…¥é€€åˆ°å“ªä¸€å±‚ [1/2/3ï¼Œé»˜è®¤ 2]:
+set /p LEVEL=ÇëÊäÈëÍËµ½ÄÄÒ»²ã [1/2/3£¬Ä¬ÈÏ 2]:
 
 if "%LEVEL%"=="" set LEVEL=2
 
 echo.
-:: â”€â”€ å±‚ 1ï¼šåªå…³ a11yï¼ˆè¿›ç¨‹è¿˜åœ¨ï¼Œä½†ä¸å†è¯»å±ï¼‰â”€â”€
-echo [å±‚1] å…³é—­æ— éšœç¢æœåŠ¡...
+:: ©¤©¤ ²ã 1£ºÖ»¹Ø a11y£¨½ø³Ì»¹ÔÚ£¬µ«²»ÔÙ¶ÁÆÁ£©©¤©¤
+echo [²ã1] ¹Ø±ÕÎŞÕÏ°­·şÎñ...
 adb shell su -c "settings put secure enabled_accessibility_services null" 2>nul
 if errorlevel 1 adb shell "su -c 'settings put secure enabled_accessibility_services null'"
-echo   å·²æ³¨é”€ a11y æœåŠ¡
+echo   ÒÑ×¢Ïú a11y ·şÎñ
 if "%LEVEL%"=="1" goto done
 
-:: â”€â”€ å±‚ 2ï¼šæ€è¿›ç¨‹ï¼ˆæ¨èæ—¥å¸¸ç”¨è¿™ä¸ªï¼‰â”€â”€
-echo [å±‚2] force-stop mpprobe...
+:: ©¤©¤ ²ã 2£ºÉ±½ø³Ì£¨ÍÆ¼öÈÕ³£ÓÃÕâ¸ö£©©¤©¤
+echo [²ã2] force-stop mpprobe...
 adb shell am force-stop com.air.mpprobe
-echo   è¿›ç¨‹å·²é€€å‡º
+echo   ½ø³ÌÒÑÍË³ö
 if "%LEVEL%"=="2" goto done
 
-:: â”€â”€ å±‚ 3ï¼šåœ LSPosed æ¨¡å—ï¼ˆéŸ³é‡é”® hook æ‰çœŸæ­£å¤±æ•ˆï¼‰â”€â”€
-echo [å±‚3] åœç”¨ LSPosed æ¨¡å—...
+:: ©¤©¤ ²ã 3£ºÍ£ LSPosed Ä£¿é£¨ÒôÁ¿¼ü hook ²ÅÕæÕıÊ§Ğ§£©©¤©¤
+echo [²ã3] Í£ÓÃ LSPosed Ä£¿é...
 echo.
-echo   éœ€è¦æ‰‹åŠ¨æ“ä½œï¼ˆLSPosed æ²¡æœ‰å¯é  CLIï¼‰ï¼š
-echo     1. æ‰“å¼€ LSPosed ç®¡ç†å™¨
-echo     2. æ¨¡å— â†’ com.air.skipmodule â†’ å…³é—­ã€Œå¯ç”¨æ¨¡å—ã€
-echo     3. é‡å¯æ‰‹æœºï¼ˆsystem_server é‡Œçš„ hook æ‰ä¼šå¸è½½ï¼‰
+echo   ĞèÒªÊÖ¶¯²Ù×÷£¨LSPosed Ã»ÓĞ¿É¿¿ CLI£©£º
+echo     1. ´ò¿ª LSPosed ¹ÜÀíÆ÷
+echo     2. Ä£¿é ¡ú com.air.skipmodule ¡ú ¹Ø±Õ¡¸ÆôÓÃÄ£¿é¡¹
+echo     3. ÖØÆôÊÖ»ú£¨system_server ÀïµÄ hook ²Å»áĞ¶ÔØ£©
 echo.
-echo   æˆ–ç›´æ¥å¸è½½æ¨¡å— APKï¼š
+echo   »òÖ±½ÓĞ¶ÔØÄ£¿é APK£º
 adb shell pm list packages com.air.skipmodule >nul 2>nul
 if not errorlevel 1 (
-  set /p UNINST=  è¦ç°åœ¨å¸è½½ com.air.skipmodule å—? [y/N]:
+  set /p UNINST=  ÒªÏÖÔÚĞ¶ÔØ com.air.skipmodule Âğ? [y/N]:
   if /i "%UNINST%"=="y" (
     adb uninstall com.air.skipmodule
-    echo   å·²å¸è½½ï¼Œé‡å¯æ‰‹æœºå hook å½»åº•æ¶ˆå¤±
+    echo   ÒÑĞ¶ÔØ£¬ÖØÆôÊÖ»úºó hook ³¹µ×ÏûÊ§
   )
 )
 
 :done
 echo.
 echo ============================================================
-echo   å½“å‰çŠ¶æ€
+echo   µ±Ç°×´Ì¬
 echo ============================================================
-echo   a11y æ³¨å†Œ:
+echo   a11y ×¢²á:
 adb shell "settings get secure enabled_accessibility_services"
-echo   mpprobe è¿›ç¨‹:
+echo   mpprobe ½ø³Ì:
 adb shell "ps -A -o PID,NAME 2>/dev/null | grep mpprobe"
-echo   (ä¸Šé¢æ²¡è¾“å‡º = å·²é€€å‡º)
+echo   (ÉÏÃæÃ»Êä³ö = ÒÑÍË³ö)
 echo.
 pause

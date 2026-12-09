@@ -36,9 +36,10 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { parseScreen, parseStructured, parseAnswerText, countBlanks, detectType,
-         isOcrUiNoise, stripLeadingUiCrumb, isUiFeedback as isUiFeedbackText, stripMarkers as stripMarkersText } from './answer-core.mjs';
+         isUiFeedback as isUiFeedbackText, stripMarkers as stripMarkersText } from './answer-core.mjs';
 import { AnswerCache } from './answer-cache.mjs';
 import { qoderAvailable, qoderChat, qoderModels } from './engine-qoder.mjs';
+import { workbuddyAvailable, workbuddyChat, workbuddyModels } from './engine-workbuddy.mjs';
 
 const PORT = Number(process.env.ANSWER_PORT || 18888);
 
@@ -74,8 +75,6 @@ const FILE_CONFIG = loadConfig();
 const BIND = process.env.ANSWER_BIND || String(FILE_CONFIG.bind || '').trim() || '127.0.0.1';
 const CACHE_PATH = process.env.ANSWER_CACHE === '' ? ':memory:'
   : (process.env.ANSWER_CACHE || FILE_CONFIG.cachePath || './answer-cache.db');
-// 图片题 OCR：Python RapidOCR 微服务地址，空字符串 = 关闭
-const OCR_URL = process.env.OCR_URL || 'http://127.0.0.1:18890/ocr';
 
 // ─────────────────────────── 缓存 ───────────────────────────
 let cache = null;
@@ -137,8 +136,8 @@ function buildMessages(q) {
 
   // 题型兜底：让模型在「按题目本身看更像多选」时能自己纠正。
   //
-  // 为什么需要：题型是靠 detectType 从 OCR 文本猜的（找"多选题"标签、
-  // "包括哪些"这类线索）。OCR 漏字、版式特殊、题干被裁都会让它猜错，
+  // 为什么需要：题型是靠 detectType 从 a11y 文本猜的（找"多选题"标签、
+  // "包括哪些"这类线索）。文本漏字、版式特殊、题干被裁都会让它猜错，
   // 而 typeHint 是硬约束 —— 猜成单选，模型就只能输出 {"index":N}，
   // 多选题直接被答成单选（air 反馈「经常检测不出来是多选」）。
   //
@@ -160,10 +159,91 @@ function buildMessages(q) {
   ];
 }
 
-/** qoder 引擎：走 dsh-connect-qoder 的 cosy 通道 */
+/**
+ * 引擎路由：workbuddy(hy3) 优先，qoder 兜底。
+ *
+ * 2026-12-09 air：「我的qoder没额度了，以后优先走dsh接入的workbuddy国际版的hy3，
+ * 这个是免费的，不通的话再走qoder」
+ *
+ * ── 为什么要分两层而不是启动时选一个 ──
+ *
+ * 启动时选一个（像原来 `engineReq === 'qoder'` 那样）有个致命问题：
+ * 额度耗尽是**运行时**才发生的。qoder 上午还好好的，下午额度用完，
+ * 如果启动时就锁死引擎，服务会一直撞 403 直到用户手动重启。
+ *
+ * 所以做成「每次调用都按顺序试」：workbuddy 挂了当场降级到 qoder，
+ * 反之亦然。代价是失败时多一次往返（几十到几百毫秒），换来的是
+ * 用户永远不用管引擎这件事。
+ *
+ * ── 失败判定 ──
+ *
+ * 只有「上游拒绝」类错误才降级：401/403（鉴权/额度）、11102（模型不可用）、
+ * 11158（账号不支持）、超时、网络错误。
+ * 主动 abort（外层 signal）不降级 —— 那是我们自己超时了，换引擎重试
+ * 只会让用户多等一倍时间。
+ *
+ * @param {Array} messages
+ * @param {object} opts  { images?, fast?, vision?, timeoutMs? }
+ * @returns {Promise<string>}
+ */
+async function routeChat(messages, opts = {}) {
+  const errors = [];
+
+  // ── 1. workbuddy（hy3，免费）──
+  const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
+  if (wb.ok) {
+    try {
+      const out = await workbuddyChat(messages, {
+        model: process.env.WORKBUDDY_MODEL || 'hy3',
+        region: process.env.WORKBUDDY_REGION || 'global',
+        images: opts.images,
+        isReasoning: false,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (out) {
+        if (errors.length) {
+          console.log(`[route] workbuddy 接手（前序失败：${errors.join('；')}）`);
+        }
+        return out;
+      }
+      errors.push('workbuddy: 空回答');
+    } catch (e) {
+      // 主动取消不降级 —— 换引擎重试只会让用户多等
+      if (/请求被取消|aborted/i.test(e.message)) throw e;
+      errors.push(`workbuddy: ${e.message}`);
+      console.warn(`[route] workbuddy 失败，降级 qoder：${e.message}`);
+    }
+  } else {
+    errors.push(`workbuddy 不可用: ${wb.reason}`);
+  }
+
+  // ── 2. qoder 兜底 ──
+  const qd = qoderAvailable('cn');
+  if (!qd.ok) {
+    throw new Error(`${errors.join('；')}；qoder 也不可用: ${qd.reason}`);
+  }
+  try {
+    const model = opts.vision
+      ? (opts.fast
+        ? (process.env.QODER_FAST_MODEL || 'mmodel')
+        : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel'))
+      : (opts.fast
+        ? (process.env.QODER_FAST_MODEL || 'mmodel')
+        : (process.env.QODER_MODEL || 'dfmodel'));
+    return await qoderChat(messages, {
+      model,
+      images: opts.images,
+      ...(opts.fast ? { reasoningEffort: process.env.QODER_FAST_EFFORT || 'minimal' } : {}),
+      timeoutMs: opts.timeoutMs,
+    });
+  } catch (e) {
+    throw new Error(`${errors.join('；')}；qoder: ${e.message}`);
+  }
+}
+
+/** 文本引擎（走 routeChat：workbuddy 优先，qoder 兜底） */
 async function engineQoder(q) {
-  return qoderChat(buildMessages(q), {
-    model: process.env.QODER_MODEL || 'dfmodel',
+  return routeChat(buildMessages(q), {
     // 30s 而不是 90s：正常题 0.6-7s 就回，超过 30s 基本是网络卡死，
     // 再等下去用户早走了。真机实测出现过 58s 才返回的情况（手机已断开）。
     timeoutMs: Number(process.env.ANSWER_TIMEOUT_MS || 30000),
@@ -191,25 +271,21 @@ async function engineQoder(q) {
  * 如果哪天网关开始支持 off，改 QODER_FAST_EFFORT=off 即可，不用动代码。
  */
 async function engineQoderFast(q) {
-  return qoderChat(buildMessages(q), {
-    model: process.env.QODER_FAST_MODEL || 'mmodel',
-    reasoningEffort: process.env.QODER_FAST_EFFORT || 'minimal',
+  return routeChat(buildMessages(q), {
+    fast: true,
     timeoutMs: Number(process.env.ANSWER_FAST_TIMEOUT_MS || 20000),
   });
 }
 
 /**
- * qoder 视觉引擎：把原图直接交给模型看，跳过 OCR。
+ * qoder 视觉引擎：把原图直接交给模型看。
  *
- * 为什么需要它：RapidOCR 只能抄出文字。遇到几何图（坐标系/电路图/几何证明）、
- * 化学结构式、带下划线的完形填空时，OCR 出来的是一堆散落的标注文字，题干语义
- * 全丢了 —— 模型拿着残渣猜，正确率还不如不答。
+ * 图片题的题干在像素里，a11y 抽不到。这里把原图连同手机端抽到的选项一起交给
+ * 模型，让它自己读图补全题干语义。几何图（坐标系/电路图/几何证明）、化学结构式、
+ * 带下划线的完形填空这类题目，文本抄写拿不到图里的关系，只有看图才能答。
  *
- * 而视觉模型能直接理解图里的几何关系。实测同一张 1080x2400 截图，
- * dfmodel/gmodel_latest/mmodel 都能准确读出内容，3-7s 出结果。
- *
- * 代价：一张 1080x2400 的 PNG 转 base64 约 330KB，比 OCR 的纯文本贵得多，
- * 所以只在 OCR 判定「读不出题干」时才走这条路（见 shouldUseVision）。
+ * 实测同一张 1080x2400 截图，dfmodel/gmodel_latest/mmodel 都能准确读出内容，
+ * 3-7s 出结果。代价是一张 PNG 转 base64 约 330KB，比纯文本贵得多。
  */
 async function engineQoderVision(q, image) {
   const b64 = await imageToBase64(image);
@@ -233,7 +309,7 @@ async function engineQoderVision(q, image) {
 
   const ask = [
     '看这张手机截图，回答其中的题目。',
-    q.stem ? `题干（OCR 结果，可能不全）：${q.stem}` : '题干在图里，请自己读。',
+    q.stem ? `题干（a11y 读到的，可能不全）：${q.stem}` : '题干在图里，请自己读。',
     optText
       ? `选项：\n${optText}`
       // 图片题常见：a11y 抽不到选项（选项也画在图里）。必须让模型自己数，
@@ -242,7 +318,7 @@ async function engineQoderVision(q, image) {
     '如果图里有几何图形、坐标轴、电路图、化学结构式等，请结合图形作答。',
   ].filter(Boolean).join('\n');
 
-  return qoderChat(
+  return routeChat(
     [
       {
         role: 'system',
@@ -252,7 +328,7 @@ async function engineQoderVision(q, image) {
       { role: 'user', content: ask },
     ],
     {
-      model: process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel',
+      vision: true,
       images: [url],
       timeoutMs: Number(process.env.ANSWER_VL_TIMEOUT_MS || 90000),
     },
@@ -264,8 +340,8 @@ async function engineQoderVision(q, image) {
  *
  * ── 为什么需要它 ──
  *
- * 原来的主路径是「OCR 抄文字 → 几何恢复猜版式 → 文本模型作答」。这条路
- * 一直在跟版式搏斗，每遇到一种新排版就踩一个坑：
+ * 早年的主路径是「抄文字 → 几何恢复猜版式 → 文本模型作答」。这条路一直在跟
+ * 版式搏斗，每遇到一种新排版就踩一个坑：
  *   第 7 题：标签是裸块（只有 "A."）+ 正文首行在标签上方 → 只读到 2 选项
  *   第 10 题：标签在正文右下 → baseX 用错坐标系 → 只读到 2 选项
  *   第 5 题：题干 4 行 → 固定行数裁剪把「多选题」标签切掉 → 多选判成单选
@@ -278,19 +354,18 @@ async function engineQoderVision(q, image) {
  *   第 10 题（单选） 8637ms  type=single stem 完整  options 4  indices[1]   ✓
  *   第 7 题（单选） 10580ms  type=single stem 完整  options 4  indices[1]   ✓
  *
- * 而且第 10 题的题干比 OCR 版更准：OCR 读成「通过了哪 () 一文件?」，
- * 视觉读成「通过了哪一文件？（ ）」—— OCR 把一行拆成两段导致语序断裂。
+ * 而且第 10 题的题干视觉版更准：旧文本路径读成「通过了哪 () 一文件?」，
+ * 视觉读成「通过了哪一文件？（ ）」—— 一行被拆成两段导致语序断裂。
  *
  * ── 代价 ──
  *
- * 一张 1080x2400 PNG 转 base64 约 330KB，比 OCR 的纯文本贵得多，也更慢
- * （5~11s vs OCR 5.5s + 引擎 1~2s）。所以它**不是无条件更好**，而是
- * 「OCR 判不准时更可靠」。默认策略见 VISION_MODE。
+ * 一张 1080x2400 PNG 转 base64 约 330KB，比纯文本贵得多，也更慢（5~11s）。
+ * 现在视觉是唯一读图路径，这个代价是固定的，没有别的选择了。
  *
  * ── 输出契约 ──
  *
  * 要求模型返回结构化的题干/选项/下标，而不是只给一个字母。这样：
- *   · 选项数以模型读到的为准，不受 OCR 漏字影响
+ *   · 选项数以模型读到的为准，不受文本抽取漏字影响
  *   · 浮层能显示选项原文（用户能核对是不是这一题）
  *   · indices 直接映射字母，不需要几何恢复
  */
@@ -318,19 +393,17 @@ async function engineQoderVisionFull(image, fast = false) {
     '选项原文照抄图里的文字，不要改写、不要编号（不要带 "A." 前缀）。',
   ].join('\n');
 
-  return qoderChat(
+  return routeChat(
     [
       { role: 'system', content: sys },
       { role: 'user', content: '看这张截图，作答。' },
     ],
     {
+      vision: true,
       // fast 档用快模型 + 浅思考。视觉路径慢主要是模型端推理，不是传图 ——
       // 实测同一张图 mmodel 比 dfmodel 快 1~2s，效果在这个任务上没差别。
-      model: fast
-        ? (process.env.QODER_FAST_MODEL || 'mmodel')
-        : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel'),
+      fast,
       images: [url],
-      ...(fast ? { reasoningEffort: process.env.QODER_FAST_EFFORT || 'minimal' } : {}),
       timeoutMs: Number(process.env.ANSWER_VL_TIMEOUT_MS || 90000),
     },
   );
@@ -397,17 +470,15 @@ async function engineQoderVisionMulti(image, fast = false) {
     '如果这一屏一道题都没有，输出 {"questions":[]}。',
   ].join('\n');
 
-  return qoderChat(
+  return routeChat(
     [
       { role: 'system', content: sys },
       { role: 'user', content: '看这张截图，把能看到的题目全部找出来并作答。' },
     ],
     {
-      model: fast
-        ? (process.env.QODER_FAST_MODEL || 'mmodel')
-        : (process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel'),
+      vision: true,
+      fast,
       images: [url],
-      ...(fast ? { reasoningEffort: process.env.QODER_FAST_EFFORT || 'minimal' } : {}),
       timeoutMs: Number(process.env.ANSWER_VL_TIMEOUT_MS || 90000),
     },
   );
@@ -564,7 +635,7 @@ function isPlaceholderAnswer(s) {
 /**
  * 把 engineQoderVisionFull 的返回解析成标准的 solve() 结果。
  *
- * 和文本路径的区别：这里 q 是模型自己读出来的，不是 OCR 拼的。
+ * 和文本路径的区别：这里 q 是模型自己读出来的，不是 a11y 文本拼的。
  * 所以 type / options 都以模型为准，不需要 detectType 再猜一遍。
  *
  * @returns {{ok:boolean, type?:string, stem?:string, options?:Array, indices?:Array, reason?:string}}
@@ -590,7 +661,7 @@ function parseVisionFull(raw) {
 
   // ── 题目页校验（必须在选项/下标校验之前）──
   //
-  // 视觉主路径绕过了 OCR 路径的 structured.ok 闸门，意味着「这一屏是不是
+  // 视觉主路径绕过了文本路径的 structured.ok 闸门，意味着「这一屏是不是
   // 题目页」没人管了。实测踩到：zygote 重启后回到桌面，Vol+ 单击触发的
   // 识别把桌面天气组件当成题目，浮层贴出一大段天气 JSON
   // （{"天气":{"地区":"鹿邑县",...}}），还标着 "AI · unknown"。
@@ -599,8 +670,8 @@ function parseVisionFull(raw) {
   // 把桌面图标当选项、把组件文字当题干。
   //
   // 顺序很重要：先判题目页，再判选项数。反过来的话，非题目页通常只凑出
-  // 0~1 个选项，会先命中「选项不足」然后退回 OCR —— 而 OCR 读同一张图
-  // 照样能凑出垃圾，最后还是答一段没意义的内容。
+  // 0~1 个选项，会先命中「选项不足」然后被当成能答的题 —— 而文本引擎拿
+  // 同样的垃圾照样能凑出答案，最后还是答一段没意义的内容。
   //
   // 判据放宽到三档（2026-11-27 踩到误判）：
   //   1. 带问号
@@ -705,36 +776,23 @@ function detectImageMime(b64) {
 }
 
 /**
- * 判断该不该走视觉：OCR 出来的东西「不足以当题干」时才走。
+ * 【历史判据，已随 OCR 一起移除 —— 保留备查】
  *
- * 判据是「有效中文字数」而不是总长度 —— OCR 噪声（时间、电量、KB/s、
- * 上一题的残留）都是短碎片，加起来也不短，但有效信息为零。
+ * 原来这里有一个 shouldUseVision(q, ocrText)：在「文本引擎」和「视觉引擎」之间分流。
+ * OCR 删掉之后视觉是唯一路径，分流函数不再需要。留判据是因为它记录了
+ * 「什么样的题干必须看图」这条经验，将来若再引入文本快路径可以直接复用：
  *
- * 重要：汉字数要在 **stem 和 ocrText 里取较大者**。只看 ocrText 会误判 ——
- * 典型场景是 a11y 已经读到了完整题干（文字题），但 OCR 服务没起/超时，
- * ocrText 为空，于是被判成「读不出题干」白烧一次图片 token。
+ *   1. ANSWER_VISION=0 → 不走视觉（整条链路关掉）
+ *   2. q 为 null / q.stem 为空 → 走视觉（压根没读到题干）
+ *   3. 有效汉字数 < ANSWER_VISION_MIN_HAN（默认 8）→ 走视觉。
+ *      判据是「有效中文字数」而不是总长度 —— 状态栏噪声（时间、电量、KB/s、
+ *      上一题残留）都是短碎片，加起来也不短，但有效信息为零。
+ *      汉字数要在 stem 和 ocrText 里取较大者：只看 ocrText 会误判 ——
+ *      典型场景是 a11y 已经读到了完整题干（文字题），但 OCR 服务没起/超时，
+ *      ocrText 为空，于是被判成「读不出题干」白烧一次图片 token。
+ *   4. 题干含图形提示词（如图|下图|上图|图中|图示|坐标|曲线|电路|结构式|
+ *      几何|阴影|面积|周长|求值）→ 走视觉（图形题抄不出图）
  */
-function shouldUseVision(q, ocrText) {
-  if (process.env.ANSWER_VISION === '0') return false;
-  if (!q || !q.stem) return true;              // 压根没读到题干
-
-  const countHan = (s) => (String(s || '').match(/[\u4e00-\u9fa5]/g) || []).length;
-  const hanStem = countHan(q.stem);
-  const hanOcr = countHan(cleanOcrText(ocrText || ''));
-  const han = Math.max(hanStem, hanOcr);
-  const minHan = Number(process.env.ANSWER_VISION_MIN_HAN || 8);
-  if (han < minHan) {
-    console.log(`[vision] 有效汉字 ${han}（stem=${hanStem} ocr=${hanOcr}）< ${minHan}，改走视觉`);
-    return true;
-  }
-  // 题干里出现这些词，基本可以确定是图形题，OCR 抄不出图
-  const graphicHint = /如图|下图|上图|图中|图示|坐标|曲线|电路|结构式|几何|阴影|面积|周长|求值/;
-  if (graphicHint.test(q.stem)) {
-    console.log('[vision] 题干含图形提示词，改走视觉');
-    return true;
-  }
-  return false;
-}
 
 /** OpenAI 兼容引擎 */
 async function engineOpenAI(q) {
@@ -774,16 +832,22 @@ let engine;
  */
 let engineFallbackReason = '';
 
-if (engineReq === 'auto' || engineReq === 'qoder') {
-  const avail = qoderAvailable('cn');
-  if (avail.ok) {
-    engine = engineQoder;
-    engineMode = 'qoder';
+if (engineReq === 'auto' || engineReq === 'qoder' || engineReq === 'workbuddy') {
+  // 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+  //
+  // 原来这里只看 qoder：qoder 额度用完（403）时直接降级 heuristic，
+  // 浮层上全是假答案。现在只要两个通道有一个能连就走 routeChat，
+  // 它内部按 workbuddy → qoder 顺序自己试。
+  const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
+  const qd = qoderAvailable('cn');
+  if (wb.ok || qd.ok) {
+    engine = engineQoder;         // 内部走 routeChat
+    engineMode = wb.ok ? 'workbuddy' : 'qoder';
   } else {
     engine = engineHeuristic;
     engineMode = 'heuristic';
-    engineFallbackReason = avail.reason || '未知原因';
-    console.log(`[engine] ${engineReq} -> heuristic (${avail.reason})`);
+    engineFallbackReason = `workbuddy: ${wb.reason}；qoder: ${qd.reason}`;
+    console.log(`[engine] ${engineReq} -> heuristic (${engineFallbackReason})`);
   }
 } else if (engineReq === 'openai') {
   engine = engineOpenAI;
@@ -804,6 +868,21 @@ if (engineReq === 'auto' || engineReq === 'qoder') {
  * 所以：占位引擎的回答不写缓存、并在浮层上标明「占位」。
  */
 const isPlaceholderEngine = engineMode === 'heuristic' || engineMode === 'echo';
+
+/**
+ * 有没有可用的真 AI 引擎（workbuddy 或 qoder 任一）。
+ *
+ * 2026-12-09 air：「优先走 workbuddy 国际版的 hy3，不通的话再走 qoder」
+ * 所以「能不能走视觉」不再看 engineMode === 'qoder'，而是看这两个通道
+ * 有没有至少一个能连。routeChat 内部会按 workbuddy → qoder 顺序自己试。
+ */
+const hasAiEngine = (() => {
+  const wb = workbuddyAvailable(process.env.WORKBUDDY_REGION || 'global');
+  const qd = qoderAvailable('cn');
+  const ok = wb.ok || qd.ok;
+  console.log(`[engine] workbuddy=${wb.ok ? 'OK' : wb.reason}  qoder=${qd.ok ? 'OK' : qd.reason}`);
+  return ok;
+})();
 
 // ─────────────────────────── 核心流程 ───────────────────────────
 
@@ -873,7 +952,7 @@ function renderAnswer(ans, q) {
 }
 
 /**
- * 把手机传来的 image 字段归一成「OCR 服务能吃的 base64」。
+ * 把手机传来的 image 字段归一成 base64。
  *
  * 手机端有两条路送图：
  *   1. 截屏：直接给 base64（PNG）
@@ -906,7 +985,7 @@ async function imageToBase64(image) {
     }
     const mime = meta.split(';')[0] || 'image/svg+xml';
     console.log(`[image] data URI ${mime}, ${decoded.length} chars decoded`);
-    // SVG 走文本提取，不需要 OCR
+    // SVG 走文本提取，不需要看图
     if (mime.includes('svg')) return `__SVG__${decoded}`;
     return Buffer.from(decoded, 'binary').toString('base64');
   }
@@ -950,8 +1029,8 @@ async function imageToBase64(image) {
  * 从 SVG 源码里抽文字。
  *
  * 实测 mock 的图片题用 <text> 画题干，a11y 的 targetUrl 是 data:image/svg+xml
- * 形式的完整源码。这种情况根本不用 OCR —— 直接读 <text> 内容，
- * 零误差、零耗时，比截屏 + RapidOCR 强一个量级。
+ * 形式的完整源码。这种情况根本不用看图 —— 直接读 <text> 内容，
+ * 零误差、零耗时，比截屏 + 视觉模型强一个量级。
  * 真实学习通的题干图多为 PNG/JPEG，走不到这条分支。
  */
 function textFromSvg(svg) {
@@ -990,135 +1069,64 @@ function safeFromCode(n) {
 }
 
 /**
- * 图片题兜底：把图片交给 Python OCR 服务识别成文字。
- * @returns {Promise<string>} 识别出的整屏文字；失败返回空串
- */
-async function ocrImage(image) {
-  const r = await ocrImageEx(image);
-  return r.text;
-}
-
-/**
- * 同 ocrImage，但把 OCR 的坐标框一起带回来。
- *
- * 坐标不是锦上添花：真实答题页里选项标签（"C."）常是小字号独立元素，
- * OCR 会整个漏掉，只留缩进的正文行。纯文本无法区分「这是 C 的第一行」
- * 还是「B 的折行」—— 坐标能（见 recoverOptionsByGeometry）。
- *
- * @returns {Promise<{text:string, boxes:Array}>} 失败时 {text:'', boxes:[]}
- */
-/**
- * @param {string} image base64 / data URI / http URL
- */
-async function ocrImageEx(image) {
-  const base64 = await imageToBase64(image);
-  if (!base64) return { text: '', boxes: [] };
-
-  // SVG 直接抽 <text>，不用 OCR
-  if (base64.startsWith('__SVG__')) return { text: textFromSvg(base64.slice(7)), boxes: [] };
-
-  if (!OCR_URL) return { text: '', boxes: [] };
-  try {
-    const res = await fetch(OCR_URL, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ image: base64 }),
-      signal: AbortSignal.timeout(Number(process.env.OCR_TIMEOUT_MS || 20000)),
-    });
-    const j = await res.json();
-    if (!j.ok || !j.text) {
-      console.warn(`[ocr] failed: ${j.error || 'empty'}`);
-      return { text: '', boxes: [] };
-    }
-    const boxes = Array.isArray(j.boxes) ? j.boxes : [];
-    console.log(`[ocr] ${j.count} lines, ${j.text.length} chars, ${boxes.length} boxes`);
-    return { text: j.text, boxes };
-  } catch (e) {
-    console.warn(`[ocr] unavailable: ${e.message}`);
-    return { text: '', boxes: [] };
-  }
-}
-
-/**
- * OCR 文本预处理：去掉状态栏/标题栏/toast 碎片，把粘连的选项字母拆开。
- *
- * 实测一张 1080x2400 的图片题截图，RapidOCR 输出长这样：
- *   3.08 / 9:30 / (77 / KB/s / Exam Mock / 个报文丢失会使… / B4.避拥塞控制…
- * 前面几条是状态栏和标题栏，中间是上一题叠层的残留，最后才是真题干。
- * 不清洗会把噪声当题干喂给模型。
- */
-function cleanOcrText(ocrText) {
-  const lines = String(ocrText || '').split('\n');
-  const out = [];
-  for (let line of lines) {
-    let t = line.trim();
-    if (!t) continue;
-    if (isOcrUiNoise(t)) continue;
-    // 行首可能粘着电量/时间碎片："l78 IP 协议工作在哪一层?" → "IP 协议工作在哪一层?"
-    t = stripLeadingUiCrumb(t);
-    if (!t) continue;
-    // OCR 常把选项字母和正文粘在一起："B4.避拥塞控制导致速率骤降。"
-    // 拆成 "B. 4.避拥塞控制…" 交给 matchOption 处理
-    const glued = t.match(/^([A-J])(\d{1,2}\s*[.、．)）].*)$/);
-    if (glued) t = glued[1] + '. ' + glued[2];
-    out.push(t);
-  }
-  return out.join('\n');
-}
-
-/**
  * 一条 a11y 文本 → 答案
- * @param {string} text 整屏 a11y 文本（OCR 结果会被追加到后面）
+ * @param {string} text 整屏 a11y 文本
  * @param {object|null} preStructured 手机端区域抽取结果
- * @param {string} ocrText OCR 识别出的文字（无图题时为空串）
  * @param {boolean} force 主动识别（Vol- 长按），跳过「是不是答题页」闸门
- * @param {string} imageForVision 原图（base64/data URI/http URL），供视觉模型兜底
- * @param {Array} ocrBoxes OCR 的坐标框（可为空）。有坐标时 parseScreen 会用它
- *   做几何恢复：把「标签被 OCR 漏识别」的选项补回来（见 recoverOptionsByGeometry）
+ * @param {string} imageForVision 原图（base64/data URI/http URL），图片题直接交给视觉模型
  * @param {boolean} fast 快档（Vol+ ×2）：换快模型 + 浅思考，牺牲推理换速度
  */
-async function solve(text, preStructured, ocrText = '', force = false, imageForVision = '', ocrBoxes = null, fast = false) {
+async function solve(text, preStructured, force = false, imageForVision = '', fast = false) {
   // 手机端 a11y 区域抽取优先；没有或解析失败才退回整屏文本解析
   let structured;
   const structStem = String(preStructured?.stem || '').trim();
   const structOpts = (preStructured?.options || []).length;
 
   // 图片题：手机端抽到了选项和题型，但题干为空 —— 题干是张图。
-  // 这时 structured 是个「有选项没题干」的空壳，必须让 OCR 文本接管题干，
-  // 否则模型只能拿选项硬猜（实测「IP 在哪一层」靠四个层名猜出 B，纯属运气）。
+  // 这时 structured 是个「有选项没题干」的空壳。OCR 删掉之后不再有文本兜底，
+  // 题干只能由视觉模型自己从原图里读（见下面 useVision 那段）。
   const imageStem = !!preStructured && !structStem && structOpts >= 2 && !!preStructured.typeLabel;
 
-  if (imageStem && ocrText) {
-    // 用 OCR 文本重新解析，选项以手机端抽到的为准（OCR 可能把选项读错）
-    const cleaned = cleanOcrText(ocrText);
-    console.log(`[image-question] OCR 清洗后 ${cleaned.length} chars:\n${cleaned.slice(0, 300)}`);
-    structured = parseScreen(cleaned, { boxes: ocrBoxes });
-    if (structured.ok) {
-      // 手机端传的是字符串数组 ["A. 传输层", ...]，而 renderAnswer 要的是
-      // [{key:'A', text:'传输层'}, ...]。直接赋值会让 opts[i].text 取到
-      // undefined，叠层上只剩一个孤零零的 "C undefined"（实测）。
-      structured.primary.options = preStructured.options.map((s, i) => {
-        const raw = String(s || '').trim();
-        const m = raw.match(/^([A-J])\s*[.、．)）:：]\s*(.*)$/);
-        return m
-          ? { key: m[1], text: m[2].trim() }
-          : { key: String.fromCharCode(65 + i), text: raw };
-      });
-      structured.primary.typeLabel = preStructured.typeLabel;
-      structured.primary.type = detectType(structured.primary);
-      console.log(`[image-question] OCR 接管题干: "${String(structured.primary.stem || '').slice(0, 50)}" `
-        + `opts=${structured.primary.options.length}（沿用手机端）`);
-    } else {
-      console.log('[image-question] OCR 文本也没解析出题干，退回选项猜测');
-    }
+  if (imageStem) {
+    // 图片题直接走视觉：选项沿用手机端抽到的（它们是 a11y 读出来的，可信），
+    // 题干留空，交给视觉模型看图补全。
+    //
+    // 手机端传的是字符串数组 ["A. 传输层", ...]，而 renderAnswer 要的是
+    // [{key:'A', text:'传输层'}, ...]。直接赋值会让 opts[i].text 取到
+    // undefined，叠层上只剩一个孤零零的 "C undefined"（实测）。
+    const opts = preStructured.options.map((s, i) => {
+      const raw = String(s || '').trim();
+      const m = raw.match(/^([A-J])\s*[.、．)）:：]\s*(.*)$/);
+      return m
+        ? { key: m[1], text: m[2].trim() }
+        : { key: String.fromCharCode(65 + i), text: raw };
+    });
+    const q = {
+      stem: '',
+      options: opts,
+      typeLabel: preStructured.typeLabel,
+    };
+    q.type = detectType(q);
+    structured = {
+      ok: true,
+      mode: 'image-question',
+      questions: [q],
+      primary: q,
+      screenHash: '',
+      stableKey: '',
+      lineCount: 1 + opts.length,
+      rejected: null,
+      examPage: true,
+    };
+    console.log(`[image-question] 图片题：题干在图里，直接交给视觉模型`
+      + ` opts=${opts.length} type=${q.type}`);
   } else if (preStructured && (structStem || structOpts)) {
     structured = parseStructured(preStructured);
     console.log(`[structured] stem="${String(structured.primary?.stem || '').slice(0, 40)}" `
       + `opts=${structured.primary?.options?.length || 0} type=${structured.primary?.type || '-'}`);
   } else {
-    // 整屏文本解析。OCR 来的文本带上坐标，让 parseScreen 先做几何恢复
-    // （补回被 OCR 漏掉的选项标签）；纯 a11y 文本没有坐标，行为不变。
-    structured = parseScreen(text, { boxes: ocrBoxes });
+    // 整屏 a11y 文本解析（没有坐标框，行为与带 boxes 时一致）
+    structured = parseScreen(text);
   }
 
   if (!structured.ok) {
@@ -1128,21 +1136,19 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
     // 处理：把整屏文本当作一道题硬送模型，让模型自己判断这是什么。
     // 走的是同一条 缓存→模型→归一化 流水线，只是把闸门拆掉。
     const raw = String(text || '').trim();
-    const ocr = String(ocrText || '').trim();
-    // 判据不能用 raw 单独看：纯图片页 / Canvas 自绘页的 a11y 文本是空的，
-    // 题干全在像素里（OCR 出来的 ocrText）。只看 raw 会让 force 在这类页面上
-    // 完全失效 —— 用户长按了，服务端却回 none，浮层显示「未识别到题目」。
-    // 所以 raw 和 ocr 任一够长就放行，stem 优先用 OCR（那才是题干）。
-    const forceBody = raw.length >= 4 ? raw : (ocr.length >= 4 ? ocr : '');
+    // 判据用 a11y 文本长度：纯图片页 / Canvas 自绘页的 a11y 文本是空的，
+    // 这种页面 force 也放行不了 —— 但图片题已经在上面 imageStem 分支
+    // 拿到了结构化结果，本来就不走这里。
+    const forceBody = raw.length >= 4 ? raw : '';
     if (force && forceBody) {
-      console.log(`[force] gate bypassed, raw=${raw.length} ocr=${ocr.length} chars`);
+      console.log(`[force] gate bypassed, raw=${raw.length} chars`);
       const opts = (preStructured?.options || []).map((s, i) => {
         const str = String(s || '').trim();
         const m = str.match(/^([A-J])\s*[.、．)）:：]\s*(.*)$/);
         return m ? { key: m[1], text: m[2].trim() }
                  : { key: String.fromCharCode(65 + i), text: str };
       });
-      const forceStem = structStem || (ocr.length >= 4 ? ocr : raw);
+      const forceStem = structStem || raw;
 
       // force 不做任何「这屏是不是题目」的判定。
       //
@@ -1178,13 +1184,12 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
     // 手机端收到 source=none 会显示"未识别到题目"并保持上一题答案不变。
     const r = structured.rejected;
     // force 却什么都没拿到 —— 用户明确长按了，得说清原因，不能让浮层停在
-    // 「正在识别当前页面…」。典型场景：纯图片页 + OCR 服务没配/挂了。
+    // 「正在识别当前页面…」。典型场景：纯图片页但 a11y 什么都没抽到。
     if (force) {
       console.log(`[none] force requested but nothing usable`
-        + ` raw=${String(text || '').trim().length}`
-        + ` ocr=${String(ocrText || '').trim().length}`);
+        + ` raw=${String(text || '').trim().length}`);
       return {
-        answer: ocrText ? '这一屏没读到题干，换一题试试' : '这一屏没有文字，图片题需要 OCR 服务（未配置）',
+        answer: '这一屏没读到题干，换一题试试',
         source: 'none',
         question: null,
         structured,
@@ -1317,9 +1322,9 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
 
   // 2. 模型
   let raw;
-  // 图片题分流：OCR 读不出题干（图形题/结构式/OCR 挂了）时，直接把原图交给视觉模型。
+  // 图片题分流：只要有原图就交给视觉模型 —— OCR 已删，视觉是唯一能读图的路径。
   // 必须放在缓存之后 —— 同一题第二次长按时命中缓存，不必再烧一次图片 token。
-  const useVision = !!imageForVision && shouldUseVision(q, ocrText);
+  const useVision = !!imageForVision;
 
   /**
    * 调一次引擎，网络类错误重试一次。
@@ -1345,7 +1350,7 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
     if (useVision) {
       console.log(`[vision] 走视觉模型 model=${process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel'}`);
       raw = await callEngine(() => engineQoderVision(q, imageForVision), 'vision');
-    } else if (fast && engineMode === 'qoder') {
+    } else if (fast && hasAiEngine) {
       console.log(`[fast] 快档 model=${process.env.QODER_FAST_MODEL || 'mmodel'}`
         + ` effort=${process.env.QODER_FAST_EFFORT || 'minimal'}`);
       raw = await callEngine(() => engineQoderFast(q), 'fast');
@@ -1421,7 +1426,7 @@ async function solve(text, preStructured, ocrText = '', force = false, imageForV
   // 而且命中数越高越像「验证过的」，越不可疑。实测踩到过：一条
   // multi 题被 heuristic 写成 [0]，hits=43。
   if (cache && normalized.type !== 'short' && !isPlaceholderEngine) {
-    const src = useVision ? 'vision' : ((engineMode === 'openai' || engineMode === 'qoder') ? 'ai' : engineMode);
+    const src = useVision ? 'vision' : ((engineMode === 'openai' || hasAiEngine) ? 'ai' : engineMode);
     const wrote = cache.put(q, normalized, src);
     if (!wrote) console.log('[cache] 空题干，跳过缓存写入');
   } else if (isPlaceholderEngine) {
@@ -1651,7 +1656,6 @@ const server = http.createServer(async (req, res) => {
           model: process.env.QODER_VL_MODEL || process.env.QODER_MODEL || 'dfmodel',
           minHan: Number(process.env.ANSWER_VISION_MIN_HAN || 8),
         },
-        ocr: OCR_URL || 'disabled',
         cache: cache ? cache.stats() : null,
         uptime: Math.round(process.uptime()),
       });
@@ -1758,11 +1762,11 @@ const server = http.createServer(async (req, res) => {
 
       // 收集各条路径的失败原因。
       //
-      // review 2026-11-30（S4）：三层兜底（vision-multi → vision-first → OCR）
-      // 各自只 console.warn，最后落到 source=none 时文案统一是
+      // review 2026-11-30（S4）：两层兜底（vision-multi → vision-first）各自只
+      // console.warn，最后落到 source=none 时文案统一是
       // 「未识别到题目（当前页面不是答题页）」。
       // 但「引擎全挂」和「这屏真的没题」是两回事：
-      //   · PAT 过期 → 两次视觉 401 → OCR 服务没起 → 用户看到「没有题目」
+      //   · PAT 过期 → 两次视觉 401 → 用户看到「没有题目」
       //   · 实际是配置问题，用户会一直以为是 App 或页面的问题
       // 现在把原因累进来，source=none 时区分呈现。
       const visionErrors = [];
@@ -1796,18 +1800,17 @@ const server = http.createServer(async (req, res) => {
 
       // ── 视觉主路径（VISION_MODE=first）──
       //
-      // 整屏截图直接交给模型，由它自己找题目、选项、题型 —— 不做 OCR，
-      // 不做几何恢复。这是「AI 自己知道题目在哪」的方案。
+      // 整屏截图直接交给模型，由它自己找题目、选项、题型 —— 不做文本抽取，
+      // 不做几何恢复。这是「AI 自己知道题目在哪」的方案，也是现在唯一的读图路径。
       //
-      // 为什么值得做成主路径：OCR + 几何恢复这条路一直在跟版式搏斗，
+      // 为什么值得做成主路径：早年的「抄文字 + 几何恢复」这条路一直在跟版式搏斗，
       // 每遇到一种新排版就踩一个坑（第 7/10/5 题各一个），而且修 A 会踩坏 B。
       // 实测三道踩过坑的题，纯视觉全部一次答对，题干还更完整。
       //
-      // 但默认仍是 first —— 视觉一张 330KB 图要 5~11s，比 OCR 贵也慢；
-      // OCR 在标准版式上 7s 就能出结果。用 AIR 的按钮决定：
-      //   · off    OCR 优先，OCR 判不出才走视觉（原行为）
-      //   · first  （默认）视觉优先，失败才退回 OCR 路径
-      //   · only   只走视觉，不碰 OCR
+      // 视觉一张 330KB 图要 5~11s。用 AIR 的按钮决定走哪一档：
+      //   · off    不走整屏视觉，直接进 solve()（纯文本 a11y 路径）
+      //   · first  （默认）视觉优先，失败才退回 solve() 的文本路径
+      //   · only   只走视觉，不退回文本
       //
       // 手机端可以按请求传 vision:"first"/"only" 覆盖，方便对比实测。
       const visionMode = (reqVision || process.env.VISION_MODE || 'first').toLowerCase();
@@ -1825,7 +1828,7 @@ const server = http.createServer(async (req, res) => {
         : process.env.ANSWER_VISION_MULTI !== '0';
 
       if (image && visionMode !== 'off' && multiMode
-          && (engineMode === 'qoder' || engineMode === 'auto')) {
+          && hasAiEngine) {
         try {
           console.log(`[vision-multi] 整屏找全部题目 model=${fast
             ? (process.env.QODER_FAST_MODEL || 'mmodel')
@@ -1926,7 +1929,7 @@ const server = http.createServer(async (req, res) => {
               screenCachePut(imgKey, respBody);
               return json(res, respBody);
             }
-            console.warn('[vision-multi] 全部渲染空答案，退回单题/OCR 路径');
+            console.warn('[vision-multi] 全部渲染空答案，退回单题视觉路径');
           } else if (m.notQuestion) {
             // force 时不能一票否决。
             //
@@ -1934,7 +1937,7 @@ const server = http.createServer(async (req, res) => {
             // 就直接返回「这一屏没有题目」，用户按了等于没按。
             // 模型判错的情况确实存在（题目被浮层遮住、版式特殊），
             // 而用户的眼睛比模型可靠 —— 他说有题就是有题。
-            // 所以 force 时继续往下走：单题视觉 → OCR，多给几次机会。
+            // 所以 force 时继续往下走：单题视觉 → solve()，多给几次机会。
             if (force) {
               console.log(`[vision-multi] 判定非题目页（${m.reason}），但 force=true → 继续尝试`);
               visionErrors.push(`vision-multi: 模型判定无题（${m.reason}）`);
@@ -1969,17 +1972,17 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           // 不再静默吞掉。
           //
-          // review 2026-11-30（S4）：原来三层兜底（vision-multi → vision-first
-          // → OCR）各自只 console.warn，最后落到 source=none 时文案是
+          // review 2026-11-30（S4）：原来两层兜底（vision-multi → vision-first）
+          // 各自只 console.warn，最后落到 source=none 时文案是
           // 「未识别到题目（当前页面不是答题页）」。
-          // 用户以为页面不对，实际可能是 PAT 过期 / 引擎 401 / OCR 服务没起。
+          // 用户以为页面不对，实际可能是 PAT 过期 / 引擎 401。
           // /health 也看不出来（那里只看启动时的可用性）。
           console.warn(`[vision-multi] 失败：${e.message}，退回单题路径`);
           visionErrors.push(`vision-multi: ${e.message}`);
         }
       }
 
-      if (image && visionMode !== 'off' && (engineMode === 'qoder' || engineMode === 'auto')) {
+      if (image && visionMode !== 'off' && hasAiEngine) {
         try {
           console.log(`[vision-first] 整屏交给模型 model=${fast
             ? (process.env.QODER_FAST_MODEL || 'mmodel')
@@ -1990,10 +1993,9 @@ const server = http.createServer(async (req, res) => {
 
           // 解析失败重试一次。
           //
-          // 为什么值得重试：退回 OCR 的代价很大 —— 第 1 题 OCR 只读到 2 个选项
-          // （C/D 丢了），直接答不了；而视觉重试一次通常就对了（模型偶尔会
-          // 返回带解释的文本而不是纯 JSON）。多花 5s 换一个能用的答案，
-          // 比立刻退回一条注定失败的路径划算。
+          // 为什么值得重试：模型偶尔会返回带解释的文本而不是纯 JSON，
+          // 解析不过就直接放弃太可惜 —— 视觉重试一次通常就对了。
+          // 多花 5s 换一个能用的答案，比立刻退回文本路径划算。
           //
           // 但「不像题目页」不重试 —— 那是明确的否定结论，同一张图重看一次
           // 还是同样的结论，白花 5s。
@@ -2070,22 +2072,22 @@ const server = http.createServer(async (req, res) => {
                 return body;
               })());
             }
-            console.warn(`[vision-first] 渲染出占位/空答案（${JSON.stringify(vanswer)}），退回 OCR 路径`);
+            console.warn(`[vision-first] 渲染出占位/空答案（${JSON.stringify(vanswer)}），退回文本路径`);
             visionErrors.push(`vision-first: 模型未给出有效答案`);
           } else if (v.notQuestion) {
-            // 视觉明确判定「这不是题目页」→ 直接回 none，不要再退回 OCR。
+            // 视觉明确判定「这不是题目页」→ 直接回 none，不要再退回文本路径。
             //
-            // 为什么不能退回：OCR 读的是同一张图，桌面/聊天列表的文字
+            // 为什么不能退回：文本引擎拿的是同一张屏的 a11y 文字，桌面/聊天列表
             // 照样能凑出「题干+选项」，最后还是会答一段垃圾。实测踩到
             // 桌面天气组件被当成题目、浮层贴出整段天气 JSON。
-            // 视觉模型看图比 OCR 文本更可靠地判断「这里有没有题」，它的
+            // 视觉模型看图比文本更可靠地判断「这里有没有题」，它的
             // 否定结论应当直接采信。
             //
             // 但 force 例外（review 2026-11-30 S7）：用户主动按了，
             // 他说有题就是有题 —— 模型可能被浮层遮挡、版式特殊骗到。
-            // 这时继续走 OCR，多给一次机会，而不是让用户按了没反应。
+            // 这时继续走 solve()，多给一次机会，而不是让用户按了没反应。
             if (force) {
-              console.log(`[vision-first] 判定非题目页（${v.reason}），但 force=true → 继续走 OCR`);
+              console.log(`[vision-first] 判定非题目页（${v.reason}），但 force=true → 继续走 solve()`);
               visionErrors.push(`vision-first: 模型判定无题（${v.reason}）`);
             } else {
               console.log(`[vision-first] 判定非题目页：${v.reason}`);
@@ -2102,14 +2104,14 @@ const server = http.createServer(async (req, res) => {
               return json(res, body);
             }
           } else {
-            console.warn(`[vision-first] 不可用：${v.reason}，退回 OCR 路径`);
+            console.warn(`[vision-first] 不可用：${v.reason}，退回文本路径`);
             visionErrors.push(`vision-first: ${v.reason}`);
           }
         } catch (e) {
-          console.warn(`[vision-first] 失败：${e.message}，退回 OCR 路径`);
+          console.warn(`[vision-first] 失败：${e.message}，退回文本路径`);
           visionErrors.push(`vision-first: ${e.message}`);
         }
-        // only 模式不退回 OCR —— 用户明确要求只走视觉，退回会让人分不清
+        // only 模式不退回文本 —— 用户明确要求只走视觉，退回会让人分不清
         // 到底是哪条路径出的结果。直接报错，信息更明确。
         //
         // 但「非题目页」不是失败，是正常结论 —— 这条必须在 only 分支之前
@@ -2117,7 +2119,7 @@ const server = http.createServer(async (req, res) => {
         // 「这一屏没题目」误报成「视觉识别失败」。
         if (visionMode === 'only') {
           return json(res, {
-            answer: '视觉识别失败（VISION_MODE=only，未退回 OCR）',
+            answer: '视觉识别失败（VISION_MODE=only，未退回其他路径）',
             source: 'error',
             type: null,
             question: null,
@@ -2126,25 +2128,10 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // 图片题兜底：a11y 没读到题干但手机传了截图 → OCR 补文字
-      let ocrText = '';
-      let ocrBoxes = null;
-      if (image) {
-        try {
-          const o = await ocrImageEx(image);
-          ocrText = o.text;
-          ocrBoxes = o.boxes;
-          if (ocrText) text = text ? text + '\n' + ocrText : ocrText;
-        } catch (e) {
-          // OCR 服务没起 / 超时也要记下来，否则最终只会说「没有题目」
-          console.warn(`[ocr] 失败：${e.message}`);
-          visionErrors.push(`ocr: ${e.message}`);
-        }
-      }
-      // 原图同时留给视觉模型：OCR 读不出题干时直接让模型看图
+      // 原图留给视觉模型：图片题直接让模型看图（OCR 已删，视觉是唯一读图路径）。
       // solve 内部还可能调 engineQoderVision + callEngine 重试，同样要受预算约束。
       const r = await withBudget(
-        solve(text, structured, ocrText, force, image || '', ocrBoxes, fast),
+        solve(text, structured, force, image || '', fast),
         Math.max(remain(), 3000),   // 至少给 3s，让它有机会走完缓存/纯文本快路径
         'solve');
       const from = req.socket.remoteAddress || '-';
@@ -2153,12 +2140,12 @@ const server = http.createServer(async (req, res) => {
         + (visionErrors.length ? ` errors=${visionErrors.length}` : ''));
 
       // source=none 有两种完全不同的含义，必须区分：
-      //   · 引擎/OCR 有失败记录 → 是「引擎挂了」，不是「没有题目」
+      //   · 引擎有失败记录 → 是「引擎挂了」，不是「没有题目」
       //   · 全程无错 → 模型确实判定这屏没题
       //
       // review 2026-11-30（S4）：以前两者都回「未识别到题目（当前页面不是
-      // 答题页）」，用户会一直去检查页面和 App，而真正的问题在 PAT 过期
-      // 或 OCR 服务没起，/health 也看不出来。
+      // 答题页）」，用户会一直去检查页面和 App，而真正的问题在 PAT 过期，
+      // /health 也看不出来。
       //
       // 但 reason='options-incomplete' 是第三种情况：题在、选项没读全，
       // 文案已经说了「请滚动」，不要再覆盖成「引擎错误」误导用户。
@@ -2213,8 +2200,6 @@ const server = http.createServer(async (req, res) => {
 // 用 ANSWER_NO_LISTEN=1 跳过 listen，只导出纯函数。
 export const __test_imageToBase64 = imageToBase64;
 export const __test_textFromSvg = textFromSvg;
-export const __test_cleanOcrText = cleanOcrText;
-export const __test_shouldUseVision = shouldUseVision;
 export const __test_detectImageMime = detectImageMime;
 export const __test_renderAnswer = renderAnswer;
 export const __test_parseVisionFull = parseVisionFull;

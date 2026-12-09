@@ -1,17 +1,16 @@
 @echo off
-chcp 65001 >nul
-title cx-exam-helper PC ç®¡ç†é¡µ
+title cx-exam-helper PC ¹ÜÀíÒ³
 cd /d "%~dp0"
 echo ============================================
 echo  cx-exam-helper  PC Manager
 echo  URL: http://127.0.0.1:18889
 echo ============================================
 echo.
-echo  å…³é—­æ­¤çª—å£å³é€€å‡ºç®¡ç†é¡µï¼ˆç­”é¢˜æœåŠ¡ä¼šä¸€å¹¶åœæ­¢ï¼‰ã€‚
+echo  ¹Ø±Õ´Ë´°¿Ú¼´ÍË³ö¹ÜÀíÒ³£¨´ğÌâ·şÎñ»áÒ»²¢Í£Ö¹£©¡£
 echo.
 node "%~dp0server\manager.mjs"
 if errorlevel 1 (
   echo.
-  echo [ERROR] å¯åŠ¨å¤±è´¥ã€‚è¯·ç¡®è®¤å·²å®‰è£… Node.js 18+ï¼ˆæ¨è Node 20/22/24ï¼‰ã€‚
+  echo [ERROR] Æô¶¯Ê§°Ü¡£ÇëÈ·ÈÏÒÑ°²×° Node.js 18+£¨ÍÆ¼ö Node 20/22/24£©¡£
   pause
 )

@@ -1,30 +1,35 @@
 @echo off
-chcp 65001 >nul
-title cx-exam-helper åœæ­¢
+rem ±¾ÎÄ¼þ±ØÐëÊÇ UTF-8 **´ø BOM**£¬·ñÔò cmd °´ GBK ¶ÁÈë£¬ÖÐÎÄÈ«ÂÒÂë¡£
+title cx-exam-helper Í£Ö¹
 cd /d "%~dp0"
 
 echo ============================================================
-echo   cx-exam-helper  åœæ­¢ PC ç«¯å…¨éƒ¨æœåŠ¡
+echo   cx-exam-helper  Í£Ö¹ PC ¶ËÈ«²¿·þÎñ
 echo ============================================================
 echo.
 
-:: â”€â”€ 1. åœç­”é¢˜æœåŠ¡ / ç®¡ç†é¡µï¼ˆæŒ‰ç«¯å£æ‰¾è¿›ç¨‹ï¼‰â”€â”€
-for %%P in (18888 18889 18890) do (
-  powershell -NoProfile -Command "$c = Get-NetTCPConnection -LocalPort %%P -State Listen -ErrorAction SilentlyContinue; if ($c) { $c | ForEach-Object { try { Stop-Process -Id $_.OwningProcess -Force -ErrorAction Stop; Write-Host '  å·²åœç«¯å£ %%P (pid ' $_.OwningProcess ')' } catch {} } } else { Write-Host '  ç«¯å£ %%P æœªå ç”¨' }"
-)
+:: ©¤©¤ 1. Í£´ðÌâ·þÎñ / ¹ÜÀíÒ³£¨°´¶Ë¿ÚÕÒ½ø³Ì£©©¤©¤
+:: ¶Ë¿ÚÁÐ±íÀï±£ÁôÁË 18890£¨OCR£©£ºOCR ÒÑËæ 2026-12-09 µÄ¾ö¶¨ÒÆ³ý£¬
+:: µ«ÓÃ»§Éý¼¶ºó¾É OCR ·þÎñ¿ÉÄÜ»¹ÔÚºóÌ¨ÅÜ×Å£¬ÒªÄÜÇåµô¡£
+::
+:: ÎªÊ²Ã´×ß¶ÀÁ¢ ps1£ºÔ­À´°Ñ PowerShell ÃüÁîÄÚÁªÔÚ for %%P Ñ­»·Àï£¬
+:: ¶øÃüÁîÀïÓÐ `|`£¨¹ÜµÀ£©¡£cmd ÔÚ for Ñ­»·ÌåÄÚÓöµ½Î´×ªÒåµÄ `|` »á±¨
+:: `| was unexpected at this time` ¡ª¡ª 2026-12-09 Êµ²â¸´ÏÖ¡£
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\stop-ports.ps1"
 
-:: â”€â”€ 2. æ¸… adb reverse â”€â”€
+:: ©¤©¤ 2. Çå adb reverse ©¤©¤
 where adb >nul 2>nul
 if not errorlevel 1 (
   adb reverse --remove tcp:18888 >nul 2>nul
   adb reverse --remove-all >nul 2>nul
-  echo   å·²æ¸… USB è½¬å‘
+  echo   ÒÑÇå USB ×ª·¢
 )
 
-:: â”€â”€ 3. å…³æŽ‰é—ç•™çš„ node / python å­çª—å£ â”€â”€
+:: ©¤©¤ 3. ¹ØµôÒÅÁôµÄ node / python ×Ó´°¿Ú ©¤©¤
 taskkill /FI "WINDOWTITLE eq cx-manager*" /T /F >nul 2>nul
+:: cx-ocr ÊÇÀÏ°æ±¾ÒÅÁôµÄ´°¿ÚÃû£¬Í¬ÑùÎªÁËÇåÀí¶ø±£Áô
 taskkill /FI "WINDOWTITLE eq cx-ocr*" /T /F >nul 2>nul
 
 echo.
-echo å®Œæˆã€‚æ‰‹æœºç«¯ a11y æœåŠ¡ä¸å—å½±å“ï¼ˆè§ stop-device.cmdï¼‰ã€‚
+echo Íê³É¡£ÊÖ»ú¶Ë a11y ·þÎñ²»ÊÜÓ°Ïì£¨¼û stop-device.cmd£©¡£
 pause
