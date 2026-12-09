@@ -132,9 +132,38 @@ public class Main extends Activity {
         saveApi.setText("保存直连配置");
         saveApi.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                ConfigStore.setApiBase(apiBaseEt.getText().toString());
-                ConfigStore.setApiModel(apiModelEt.getText().toString());
+                String base = apiBaseEt.getText().toString();
+                String model = apiModelEt.getText().toString();
                 String k = apiKeyEt.getText().toString();
+
+                // ── 防呆：key 框里填了 URL ──
+                //
+                // 2026-12-09 air 实测踩到：他把 https://openrouter.ai/api/v1
+                // 粘进了 Key 框（三个框挨得近，粘贴时焦点在错的框），
+                // 结果状态页显示「已启用（http****）」，请求发出去是
+                // 401 Missing Authentication header。
+                //
+                // 这个错误极难自查：界面上 Key 框是圆点，看不出内容；
+                // 错误信息说「Missing Authentication header」，听起来像
+                // 程序没发头，实际上是头发了但值是 URL。
+                //
+                // 所以在保存时拦一道：key 不该以 http 开头、不该含 /。
+                if (k.trim().toLowerCase().startsWith("http")
+                        || k.trim().contains("/")) {
+                    Bus.publishStatus("Key 框里填的是网址，不是 API Key。"
+                            + "Key 形如 sk-xxx，不带 http、不带斜杠", "err");
+                    dump();
+                    return;
+                }
+                // base 反过来填了 key 的话也拦一下
+                if (base.trim().startsWith("sk-")) {
+                    Bus.publishStatus("Base 框里填的是 API Key，应该填网址", "err");
+                    dump();
+                    return;
+                }
+
+                ConfigStore.setApiBase(base);
+                ConfigStore.setApiModel(model);
                 // 留空视为「清除」，而不是「保持原值」——
                 // 界面上本来就不显示旧 key（密码框），留空保存如果被当成
                 // 「不改」用户就永远清不掉 key 了。
@@ -163,6 +192,42 @@ public class Main extends Activity {
         refresh.setText("刷新状态");
         refresh.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { dump(); }
+        });
+
+        // ── 截图分辨率档位 ──
+        //
+        // 2026-12-09 air：「那台机器还反应回答正确率很低，会不会还是有ocr残留
+        // 或者是截图问题，如果是分辨率问题是不是可以来个选项自行选择」
+        //
+        // 正确率低的可能原因之一是图太小看不清。720 宽对纯文字题够用，
+        // 但带公式、化学式、电路图、表格的题会糊。给四档让用户自己试。
+        final Button shotBtn = new Button(this);
+        shotBtn.setText("截图分辨率：" + ConfigStore.shotScaleLabel(ConfigStore.shotScale()));
+        shotBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final int cur = ConfigStore.shotScale();
+                final String[] labels = new String[]{
+                        ConfigStore.shotScaleLabel(0),
+                        ConfigStore.shotScaleLabel(1),
+                        ConfigStore.shotScaleLabel(2),
+                        ConfigStore.shotScaleLabel(3),
+                };
+                new android.app.AlertDialog.Builder(Main.this)
+                        .setTitle("截图分辨率")
+                        .setSingleChoiceItems(labels, cur, new android.content.DialogInterface.OnClickListener() {
+                            public void onClick(android.content.DialogInterface d, int which) {
+                                ConfigStore.setShotScale(which);
+                                shotBtn.setText("截图分辨率："
+                                        + ConfigStore.shotScaleLabel(ConfigStore.shotScale()));
+                                Bus.publishStatus("分辨率已改为 "
+                                        + ConfigStore.shotScaleLabel(which), "ok");
+                                d.dismiss();
+                                dump();
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
         });
 
         // ── 总开关：不停服务，只让叠层/截屏不工作 ──
@@ -229,6 +294,7 @@ public class Main extends Activity {
         root.addView(saveEp);
         root.addView(a11y);
         root.addView(refresh);
+        root.addView(shotBtn);
         root.addView(master);
         root.addView(treeDump);
         root.addView(shutdown);
@@ -253,6 +319,7 @@ public class Main extends Activity {
         sb.append("服务地址：").append(ConfigStore.endpoint()).append('\n');
         sb.append("总开关：").append(ToggleStore.appOn() ? "开" : "关").append('\n');
         sb.append("叠层：").append(ToggleStore.overlayOn() ? "显示" : "隐藏").append('\n');
+        sb.append("截图分辨率：").append(ConfigStore.shotScaleLabel(ConfigStore.shotScale())).append('\n');
 
         // ── 无障碍服务是否真的在跑 ──
         //

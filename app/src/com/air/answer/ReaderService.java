@@ -1148,6 +1148,10 @@ public class ReaderService extends AccessibilityService {
                 // force 时同样跳过：用户主动要的这一次，答案再一样也要重新画上去
                 if (!force && !dedupKey.isEmpty() && dedupKey.equals(lastScreenHash)) {
                     Log.d(TAG, "image url skip same question " + dedupKey);
+                    // 同 OCR 路径：去重时浮层必须回到正确状态（见下方注释）
+                    if (overlay != null && ToggleStore.overlayOn() && ToggleStore.appOn()) {
+                        overlay.show();
+                    }
                     return;
                 }
                 lastScreenHash = dedupKey;
@@ -1337,6 +1341,23 @@ public class ReaderService extends AccessibilityService {
                 String dedupKey = a.stableKey.isEmpty() ? a.screenHash : a.stableKey;
                 if (!force && !dedupKey.isEmpty() && dedupKey.equals(lastScreenHash)) {
                     Log.d(TAG, "OCR fallback skip same question " + dedupKey);
+                    // ── 同一题也要把浮层重新挂上 ──
+                    //
+                    // 2026-12-09 air：「有台无root设备反应扫描完题目后需要切换
+                    // 当前软件悬浮窗才会刷新，否则一直是之前的那一题」
+                    //
+                    // 根因：图片路径要先 hide() 浮层再截屏（否则截到自己给的
+                    // 答案），答案回来后如果判定「同一题」就直接 return ——
+                    // 浮层停在隐藏状态，或者停在上一次 render 的内容上。
+                    //
+                    // 切软件时 onAccessibilityEvent 触发 overlay.show()，
+                    // show() 里会读 Bus.last() 重新渲染，所以看起来「切一下
+                    // 就好了」。实际是去重路径漏了重画这一步。
+                    //
+                    // 这里补上：去重不等于什么都不做，浮层必须回到正确状态。
+                    if (overlay != null && ToggleStore.overlayOn() && ToggleStore.appOn()) {
+                        overlay.show();
+                    }
                     return;
                 }
                 lastScreenHash = dedupKey;
@@ -1454,8 +1475,15 @@ public class ReaderService extends AccessibilityService {
         if (w <= 0 || h <= 0) return null;
 
         // 只缩小不放大
+        //
+        // 2026-12-09：宽度/质量改成从 ConfigStore 读，用户可在配置页选档位。
+        // shotWidth() 返回 0 表示「原始分辨率」，此时 sample 也保持 1。
+        final int targetW = ConfigStore.shotWidth(w);
+        final int quality = ConfigStore.shotQuality();
         int sample = 1;
-        while (w / sample > TARGET_SCREEN_WIDTH * 2) sample *= 2;
+        if (targetW > 0) {
+            while (w / sample > targetW * 2) sample *= 2;
+        }
 
         opts.inJustDecodeBounds = false;
         opts.inSampleSize = sample;
@@ -1465,14 +1493,14 @@ public class ReaderService extends AccessibilityService {
 
         android.graphics.Bitmap scaled = bm;
         try {
-            if (bm.getWidth() > TARGET_SCREEN_WIDTH) {
-                int nh = (int) (bm.getHeight() * (TARGET_SCREEN_WIDTH / (float) bm.getWidth()));
+            if (targetW > 0 && bm.getWidth() > targetW) {
+                int nh = (int) (bm.getHeight() * (targetW / (float) bm.getWidth()));
                 scaled = android.graphics.Bitmap.createScaledBitmap(
-                        bm, TARGET_SCREEN_WIDTH, Math.max(1, nh), true);
+                        bm, targetW, Math.max(1, nh), true);
             }
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             try {
-                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos);
+                scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, bos);
             } finally {
                 try { bos.close(); } catch (java.io.IOException ignored) { }
             }

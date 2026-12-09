@@ -29,6 +29,8 @@ public final class ConfigStore {
     private static final String K_API_BASE = "apiBase";
     private static final String K_API_KEY = "apiKey";
     private static final String K_API_MODEL = "apiModel";
+    /** 截图宽度档位：0=低(540) 1=中(720，默认) 2=高(1080) 3=原始 */
+    private static final String K_SHOT_SCALE = "shotScale";
     public static final String DEFAULT_ENDPOINT = "http://127.0.0.1:18888/answer";
     public static final String DEFAULT_API_BASE = "https://api.deepseek.com/v1";
     public static final String DEFAULT_API_MODEL = "deepseek-chat";
@@ -39,6 +41,7 @@ public final class ConfigStore {
     private static volatile String apiBase = DEFAULT_API_BASE;
     private static volatile String apiKey = "";
     private static volatile String apiModel = DEFAULT_API_MODEL;
+    private static volatile int shotScale = 1;
 
     public static void init(Context c) {
         if (sp != null) return;
@@ -50,6 +53,7 @@ public final class ConfigStore {
         apiBase = sp.getString(K_API_BASE, DEFAULT_API_BASE);
         apiKey = sp.getString(K_API_KEY, "");
         apiModel = sp.getString(K_API_MODEL, DEFAULT_API_MODEL);
+        shotScale = sp.getInt(K_SHOT_SCALE, 1);
         Log.d(TAG, "endpoint=" + endpoint + " (file=" + fromFile + " sp=" + fromSp + ")");
         // 只打「有没有配」，绝不打 key 本身
         Log.d(TAG, "direct api: base=" + apiBase + " model=" + apiModel
@@ -79,9 +83,64 @@ public final class ConfigStore {
     public static String apiBase() {
         return (apiBase == null || apiBase.trim().isEmpty()) ? DEFAULT_API_BASE : apiBase;
     }
-
     public static String apiModel() {
         return (apiModel == null || apiModel.trim().isEmpty()) ? DEFAULT_API_MODEL : apiModel;
+    }
+
+    /**
+     * 截图宽度档位。
+     *
+     * 2026-12-09 air：「那台机器还反应回答正确率很低，会不会还是有ocr残留
+     * 或者是截图问题，如果是分辨率问题是不是可以来个选项自行选择」
+     *
+     * 正确率低的可能原因之一是小图看不清 —— 720 宽对纯文字题够用，
+     * 但带公式、化学式、电路图、表格的题会糊。档位让用户自己权衡：
+     *
+     *   0 = 540 宽  ~53KB  最快，纯文字题够用
+     *   1 = 720 宽  ~89KB  默认，实测性价比最高
+     *   2 = 1080 宽 ~242KB 公式/图表题，慢约 3s
+     *   3 = 原始   视机型   最清晰，最慢
+     *
+     * 实测（同一张试卷图）：1080/q85 242KB 8835ms → 720/q60 89KB 5637ms
+     * → 540/q50 53KB 6545ms。瓶颈是模型推理不是传输，所以 540 反而更慢
+     * （模型要"猜"更多）。默认 720。
+     */
+    public static int shotScale() { return shotScale; }
+
+    /** 实际用的目标宽度；0 表示不缩放（用原始宽度） */
+    public static int shotWidth(int originalWidth) {
+        switch (shotScale) {
+            case 0: return 540;
+            case 2: return 1080;
+            case 3: return 0;          // 0 = 不缩放
+            default: return 720;
+        }
+    }
+
+    /** JPEG 质量跟着档位走：图越大质量可以越低，图小则要保清晰度 */
+    public static int shotQuality() {
+        switch (shotScale) {
+            case 0: return 55;
+            case 2: return 70;
+            case 3: return 80;
+            default: return 60;
+        }
+    }
+
+    public static void setShotScale(int v) {
+        shotScale = (v < 0 || v > 3) ? 1 : v;
+        if (sp != null) sp.edit().putInt(K_SHOT_SCALE, shotScale).apply();
+        Log.d(TAG, "shot scale set to " + shotScale);
+    }
+
+    /** 档位的中文说明，给 UI 用 */
+    public static String shotScaleLabel(int v) {
+        switch (v) {
+            case 0: return "低 · 540 宽（最快，纯文字题）";
+            case 2: return "高 · 1080 宽（公式/图表题，慢约 3s）";
+            case 3: return "原始分辨率（最清晰，最慢）";
+            default: return "中 · 720 宽（默认，推荐）";
+        }
     }
 
     /** 仅供网络请求读取；不要打印、不要写文件、不要塞进任何 dump */
