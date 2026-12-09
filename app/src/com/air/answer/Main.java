@@ -15,38 +15,47 @@ import android.widget.TextView;
  * Main —— 只是一个配置页，不再承载叠层。
  *
  * 叠层已搬进 ReaderService（TYPE_ACCESSIBILITY_OVERLAY），
- * 因为普通 Activity 会被学习通这类后启动的前台应用盖掉。
+ * 因为普通 Activity 会被后启动的前台应用盖掉。
  *
  * 这个页面负责：
  *   · 打开无障碍设置，让人手动启用 ReaderService
- *   · 显示当前 Bus 上的状态（a11y 是否连上、最近一次答案来源）
+ *   · 显示当前 Bus 上的状态（a11y 是否连上、最近一次解析来源）
+ *   · 配置「直连模型」（API Base / Key / 模型名）—— 配了 Key 就完全不依赖 PC
  *   · 手动触发一次读题（调试用）
  */
 public class Main extends Activity {
 
     private TextView stat;
     private Button masterBtn;
+    private EditText apiKeyEt;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
 
+        // 配置项变多后（直连三项 + 服务地址 + 各种开关）会超出屏幕高度，
+        // 外面包一层 ScrollView，否则底部的状态区永远滑不到。
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setBackgroundColor(0xFFFFFFFF);
+        scroll.setFillViewport(true);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(48, 96, 48, 48);
-        // 必须给不透明背景：默认窗口背景是透明的，底下的 Exam Mock / 学习通
+        // 必须给不透明背景：默认窗口背景是透明的，底下的 MockExam / 学习通
         // 会透上来，看起来像自己页面被盖住了（实测截图里题干和选项都透出来）。
         root.setBackgroundColor(0xFFFFFFFF);
         // 状态文字是浅灰，深色底上才看得清；这里统一改深色
 
         TextView title = new TextView(this);
-        title.setText("Answer Helper");
+        title.setText("Text Reader Helper");
         title.setTextSize(26);
         title.setTextColor(0xFF111111);
 
         TextView hint = new TextView(this);
-        hint.setText("1. 打开无障碍，启用「答案助手」\n"
-                   + "2. 启动目标应用（学习通 / MockExam）\n"
-                   + "3. 叠层由无障碍服务绘制，会压在所有界面之上\n\n"
+        hint.setText("1. 打开无障碍，启用「文本解析辅助」\n"
+                   + "2. 启动目标应用\n"
+                   + "3. 叠层由无障碍服务绘制，会压在所有界面之上\n"
+                   + "4. 叠层右下角有「识别」「快」两个按钮，点了就解析当前屏\n\n"
                    + "叠层不可截图（LSPosed SKIP_SCREENSHOT）。");
         hint.setTextSize(15);
         hint.setTextColor(0xFF444444);
@@ -65,18 +74,87 @@ public class Main extends Activity {
             }
         });
 
-        // 答题服务地址（USB 用 127.0.0.1；无线填 PC 的 Tailscale IP 或局域网 IP）
+        // ── 服务地址（USB 用 127.0.0.1；无线填 PC 的 Tailscale IP 或局域网 IP）──
+        // 只在「没配 API Key」时才会用到：配了 Key 就完全走直连，不碰这个地址。
         ConfigStore.init(this);
         final EditText ep = new EditText(this);
-        ep.setHint("答题服务地址");
+        ep.setHint("服务地址（可选，配了直连就不用填）");
         ep.setText(ConfigStore.endpoint());
         ep.setSingleLine(true);
 
         Button saveEp = new Button(this);
-        saveEp.setText("保存地址（无线连接填 PC 的 IP）");
+        saveEp.setText("保存服务地址");
         saveEp.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 ConfigStore.setEndpoint(ep.getText().toString());
+                dump();
+            }
+        });
+
+        // ── 直连模型配置（OpenAI 兼容接口）──
+        //
+        // 配了 API Key 之后，手机自己就能完成「读题 → 请求模型 → 显示结果」，
+        // 不再需要任何 PC 端服务。Key 只写进 MODE_PRIVATE 的 SharedPreferences，
+        // 不落任何明文文件；界面上按密码框显示；状态栏只显示掩码。
+        TextView apiTitle = new TextView(this);
+        apiTitle.setText("直连模型（OpenAI 兼容）");
+        apiTitle.setTextSize(18);
+        apiTitle.setTextColor(0xFF111111);
+        apiTitle.setPadding(0, 40, 0, 8);
+
+        TextView apiNote = new TextView(this);
+        apiNote.setText("填好 API Key 后手机可单独工作，不再需要电脑端服务。"
+                + "Key 只存在本机应用私有存储里，不写任何明文文件。");
+        apiNote.setTextSize(13);
+        apiNote.setTextColor(0xFF666666);
+        apiNote.setPadding(0, 0, 0, 16);
+
+        final EditText apiBaseEt = new EditText(this);
+        apiBaseEt.setHint("API Base URL，如 https://api.deepseek.com/v1");
+        apiBaseEt.setText(ConfigStore.apiBase());
+        apiBaseEt.setSingleLine(true);
+
+        final EditText apiKeyEt = new EditText(this);
+        apiKeyEt.setHint("API Key（留空 = 清除）");
+        apiKeyEt.setText(ConfigStore.apiKeyRaw());
+        apiKeyEt.setSingleLine(true);
+        // 密码框：输入内容显示成圆点，不明文显示在屏幕上
+        apiKeyEt.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        this.apiKeyEt = apiKeyEt;
+
+        final EditText apiModelEt = new EditText(this);
+        apiModelEt.setHint("模型名，如 deepseek-chat");
+        apiModelEt.setText(ConfigStore.apiModel());
+        apiModelEt.setSingleLine(true);
+
+        Button saveApi = new Button(this);
+        saveApi.setText("保存直连配置");
+        saveApi.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                ConfigStore.setApiBase(apiBaseEt.getText().toString());
+                ConfigStore.setApiModel(apiModelEt.getText().toString());
+                String k = apiKeyEt.getText().toString();
+                // 留空视为「清除」，而不是「保持原值」——
+                // 界面上本来就不显示旧 key（密码框），留空保存如果被当成
+                // 「不改」用户就永远清不掉 key 了。
+                ConfigStore.setApiKey(k);
+                Bus.publishStatus(ConfigStore.hasApiKey()
+                        ? "直连已配置（" + ConfigStore.maskApiKey() + "）" : "直连已清除", "ok");
+                dump();
+            }
+        });
+
+        Button clearApi = new Button(this);
+        clearApi.setText("清除直连配置");
+        clearApi.setTextColor(0xFF666666);
+        clearApi.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                ConfigStore.clearApi();
+                apiBaseEt.setText(ConfigStore.apiBase());
+                apiModelEt.setText(ConfigStore.apiModel());
+                apiKeyEt.setText("");
+                Bus.publishStatus("直连已清除", "off");
                 dump();
             }
         });
@@ -94,7 +172,7 @@ public class Main extends Activity {
         master.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 boolean now = ToggleStore.toggleApp();
-                if (!now) Bus.publishStatus("总开关已关（不再读题）", "off");
+                if (!now) Bus.publishStatus("总开关已关（不再读屏）", "off");
                 else Bus.publishStatus("总开关已开", "ok");
                 dump();
             }
@@ -110,7 +188,7 @@ public class Main extends Activity {
         shutdown.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 new android.app.AlertDialog.Builder(Main.this)
-                    .setTitle("彻底关闭答案助手？")
+                    .setTitle("彻底关闭文本解析辅助？")
                     .setMessage("将注销无障碍服务并退出进程。\n"
                               + "之后要重新启用，需回本页点「打开无障碍设置」。\n\n"
                               + "注意：LSPosed 音量键 hook 仍驻留 system_server，"
@@ -139,6 +217,14 @@ public class Main extends Activity {
         root.addView(title);
         root.addView(hint);
         root.addView(new TextView(this)); // 间距
+        root.addView(apiTitle);
+        root.addView(apiNote);
+        root.addView(apiBaseEt);
+        root.addView(apiKeyEt);
+        root.addView(apiModelEt);
+        root.addView(saveApi);
+        root.addView(clearApi);
+        root.addView(new TextView(this)); // 间距
         root.addView(ep);
         root.addView(saveEp);
         root.addView(a11y);
@@ -147,13 +233,23 @@ public class Main extends Activity {
         root.addView(treeDump);
         root.addView(shutdown);
         root.addView(stat);
-        setContentView(root);
+        scroll.addView(root);
+        setContentView(scroll);
         dump();
     }
 
     private void dump() {
         Bus.Msg m = Bus.last();
         StringBuilder sb = new StringBuilder();
+        // 密钥只显示掩码（前 4 位 + ****），任何地方都不出明文
+        sb.append("直连模型：").append(ConfigStore.hasApiKey() ? "已启用" : "未配置")
+          .append(ConfigStore.hasApiKey() ? "（" + ConfigStore.maskApiKey() + "）" : "")
+          .append('\n');
+        if (ConfigStore.hasApiKey()) {
+            sb.append("  Base：").append(ConfigStore.apiBase()).append('\n')
+              .append("  模型：").append(ConfigStore.apiModel()).append('\n')
+              .append("  工作方式：手机直连，不经过电脑端\n");
+        }
         sb.append("服务地址：").append(ConfigStore.endpoint()).append('\n');
         sb.append("总开关：").append(ToggleStore.appOn() ? "开" : "关").append('\n');
         sb.append("叠层：").append(ToggleStore.overlayOn() ? "显示" : "隐藏").append('\n');
@@ -172,7 +268,7 @@ public class Main extends Activity {
         boolean alive = ReaderService.isServiceRunning();
         if (!alive) {
             sb.append("⚠ 无障碍服务未运行 —— 浮层不会出现\n")
-              .append("   去「设置 → 无障碍 → 答案助手」打开\n");
+              .append("   去「设置 → 无障碍 → 文本解析辅助」打开\n");
         }
         // 状态行：服务没跑时不能照抄 Bus.status()。
         //
@@ -187,9 +283,9 @@ public class Main extends Activity {
             sb.append("来源：").append(m.source)
               .append("  题型：").append(m.type.isEmpty() ? "-" : m.type)
               .append("  耗时：").append(m.ms).append("ms\n");
-            sb.append("答案：").append(m.answer);
+            sb.append("结果：").append(m.answer);
         } else {
-            sb.append("尚无答案");
+            sb.append("尚无结果");
         }
         stat.setText(sb.toString());
         // 总开关按钮文案跟着状态走

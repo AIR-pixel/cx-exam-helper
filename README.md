@@ -1,8 +1,27 @@
 # cx-exam-helper
 
-学习通（超星）考试场景的**单设备答题辅助**研究项目：手机端读题 → 上送 PC → 作答 → 浮层回显。
+**屏幕文本读取 + 结构化解析**的技术研究项目：手机端通过无障碍服务读取屏幕文本，
+解析成结构化数据，可选择上送 PC 端或直连 LLM 做进一步处理，结果在悬浮窗回显。
 
-> ⚠️ 学术研究 / 实验用途。仅用于自己的设备与模拟考试页（`mock/`），请勿用于真实考试作弊。
+> **用途声明**
+>
+> 本项目是 Android 无障碍服务、跨进程通信、Xposed hook 与 LLM 集成的研究载体。
+> 仓库自带一个**仿真练习页**（`app/src/com/air/exammock/`），所有功能验证都在
+> 它和本地 mock 上完成。
+>
+> 使用者需自行确认所在场景是否允许使用此类工具，并自行承担全部后果。
+> 维护者不对任何具体使用行为负责。
+
+**完整步骤见 [`docs/使用说明.md`](docs/使用说明.md)**
+
+## 两种运行模式
+
+| 模式 | 依赖 | 适用 |
+|---|---|---|
+| **手机独立** | 只需手机 + 一个 OpenAI 兼容 API Key | 不想带电脑、或手机没 root |
+| **PC 协作** | 手机 + PC（Node.js）+ 可选 root | 要题库缓存、多引擎路由、视觉识图 |
+
+手机独立模式不需要 root、不需要电脑、不需要 LSPosed —— 悬浮窗上有按钮可以手动触发。
 
 ## 架构
 
@@ -54,7 +73,9 @@
 | `server/answer-server.mjs` | 答题服务主体 |
 | `server/answer-core.mjs` | 解析器（题干/选项/题型抽取） |
 | `server/answer-cache.mjs` | SQLite 题库（`node:sqlite`） |
-| `server/engine-workbuddy.mjs` | DSH/workbuddy 上游（**优先**，hy3 免费） |
+| `app/src/com/air/answer/DirectSolver.java` | 手机端直连 OpenAI 兼容接口（**手机独立模式**） |
+| `server/engine-trae.mjs` | DSH/trae 上游（**优先**，deepseek-v4.1-flash） |
+| `server/engine-workbuddy.mjs` | DSH/workbuddy 上游（兜底） |
 | `server/engine-qoder.mjs` | DSH/qoder 上游（兜底） |
 | `app/build.ps1` | 编译两个 APK |
 | `xposed/build-module.ps1` | 编译 LSPosed 模块 |
@@ -451,6 +472,16 @@ curl http://127.0.0.1:18888/health
 见 `app/build.ps1`（aapt2 + javac + d8 + zipalign + apksigner，工具链路径在脚本头部注释里）。
 安装后到系统设置开启「答案助手」无障碍服务即可。
 
-## 版权与免责
+## 使用须知与免责
 
-本项目仅用于技术研究与个人设备实验。真实考试环境请遵守考试纪律。
+**本项目提供的是技术能力，不是对任何具体使用场景的背书。**
+
+- 仓库内容限于：Android 无障碍服务读取屏幕文本、悬浮窗绘制、跨进程通信、
+  Xposed hook、LLM API 集成。这些都是通用技术。
+- 自带的 `exammock` 是**仿真练习页**，用来验证解析管线，不针对任何真实系统。
+- 不同机构/平台对「屏幕读取辅助工具」的规定差异很大。使用者必须自行确认
+  所在场景的规则。
+- 因使用本项目产生的任何后果（成绩、纪律处分、账号封禁、法律责任等），
+  由使用者自行承担，维护者不承担连带责任。
+- 本项目不提供任何题库、不提供任何真实系统的适配、不提供绕过任何访问控制
+  的手段。

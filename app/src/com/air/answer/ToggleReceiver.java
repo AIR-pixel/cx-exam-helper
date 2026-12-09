@@ -16,11 +16,15 @@ import android.util.Log;
  * 广播是显式Intent + 自定义权限保护（签名级），防止第三方伪造。
  * 这里用简单做法：action 带私钥字符串，只有知道该串的模块能发。
  *
+ * 注意：悬浮窗上的「识别」「快」两个按钮不走广播 —— 它们在进程内
+ * 直接调 ReaderService.forceScanNow()，和这里的 scan / fast 分支落到
+ * 同一个方法上（见 AnswerOverlay.showButtons）。
+ *
  * which 取值：
  *   "overlay" → 切浮层显隐（Vol- ×2）
  *   "app"     → 切总开关（Vol- ×3）
  *   "scan"    → 主动识别当前屏一次（Vol- 长按 2s），不改变任何开关状态
- *   "fast"    → 快速识别（Vol+ ×2）：同 scan，但要求服务端走浅思考档
+ *   "fast"    → 快速识别（Vol+ ×2）：同 scan，但要求走浅思考档
  *   "vision"  → 视觉模式识别：整屏交给视觉模型，跳过 OCR + 几何恢复
  *   "vonly"   → 同上，但只走视觉（失败不退回 OCR），用于排查
  */

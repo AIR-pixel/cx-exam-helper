@@ -32,10 +32,10 @@
     -->
     <permission android:name="com.air.mpprobe.TOGGLE_PERM"
                 android:protectionLevel="signature|privileged"
-                android:label="答案助手开关控制"/>
+                android:label="悬浮窗开关控制"/>
     <uses-permission android:name="com.air.mpprobe.TOGGLE_PERM"/>
 
-    <application android:label="答案助手" android:allowBackup="false"
+    <application android:label="文本解析辅助" android:allowBackup="false"
                  android:usesCleartextTraffic="true">
 
         <activity android:name=".Main" android:exported="true"

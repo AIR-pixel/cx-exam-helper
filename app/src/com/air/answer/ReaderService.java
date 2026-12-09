@@ -472,7 +472,7 @@ public class ReaderService extends AccessibilityService {
         };
         Bus.setListener(busListener);
         if (ToggleStore.appOn() && ToggleStore.overlayOn()) overlay.show();
-        Bus.publishStatus("a11y 已连接 · 音量加按一下识别 / Vol-×2 弹窗 / Vol-×3 总开关", "ready");
+        Bus.publishStatus("a11y 已连接 · 点「识别」或按音量加 · Vol-×2 弹窗 / Vol-×3 总开关", "ready");
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
@@ -804,8 +804,8 @@ public class ReaderService extends AccessibilityService {
             if (ToggleStore.appOn() && isExamPage(text)) {
                 handleWithOcr(text, false, false, null);
             } else {
-                Log.d(TAG, "OCR fallback skipped: not an exam page");
-                Bus.publishStatus("未识别到题目（当前不是答题页）", "off");
+                Log.d(TAG, "OCR fallback skipped: not a question page");
+                Bus.publishStatus("未识别到内容（当前页面没有题目）", "off");
             }
             return;
         }
@@ -1141,7 +1141,7 @@ public class ReaderService extends AccessibilityService {
                     //（「这一屏没有文字，图片题需要 OCR 服务」等），
                     // 固定写"未识别到题目"会把有用信息吞掉。
                     Bus.publishStatus(a.text == null || a.text.isEmpty()
-                            ? "未识别到题目" : a.text, "off");
+                            ? "未识别到内容" : a.text, "off");
                     return;
                 }
                 String dedupKey = a.stableKey.isEmpty() ? a.screenHash : a.stableKey;
@@ -1162,8 +1162,53 @@ public class ReaderService extends AccessibilityService {
         } }, "imgurl").start();
     }
 
+    /**
+     * root 可用性探测（只跑一次，结果缓存）。
+     *
+     * 为什么需要：截图链路全靠 `su -c screencap`。无 root 版没有 su，
+     * 每次都白等 5 秒超时才失败（captureScreenBase64 里的 waitFor(5s)），
+     * 用户按一下识别要等 5 秒才看到「截屏失败」。
+     *
+     * 探测方式：跑 `su -c id`，2 秒超时。不依赖 su 二进制路径，
+     * Magisk / KernelSU / APatch 的 su 都在 PATH 里。
+     */
+    private static volatile Boolean sHasRoot = null;
+
+    static boolean hasRoot() {
+        Boolean c = sHasRoot;
+        if (c != null) return c;
+        boolean ok = false;
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{ "su", "-c", "id" });
+            ok = p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0;
+        } catch (Throwable t) {
+            ok = false;
+        } finally {
+            if (p != null) { try { p.destroy(); } catch (Throwable ignored) { } }
+        }
+        sHasRoot = ok;
+        Log.i(TAG, "root available=" + ok);
+        return ok;
+    }
+
     private void handleWithOcr(final String a11yText, final boolean force, final boolean fast,
                                final String vision) {
+        // ── 无 root：拿不到截屏，整条像素链路不可用 ──
+        //
+        // 主动识别（force）默认走「整屏截图交给模型」，但那要 `su -c screencap`。
+        // 没 root 的机器上 su 不存在 → captureScreenBase64() 返回 null，
+        // 浮层只会显示「截屏失败（需 root）」，功能等于没有。
+        //
+        // 所以这里改走文本路径：把 a11y 读到的整屏文本当题目送出去。
+        // 图片题（题干在像素里）无 root 下确实答不出 —— 那部分不做 MediaProjection，
+        // 由模型靠读到的选项硬猜，猜不出就猜不出。
+        if (!hasRoot()) {
+            Log.d(TAG, "no root: OCR path unavailable, fallback to a11y text"
+                    + " (force=" + force + ")");
+            handleText(a11yText, force, fast, vision);
+            return;
+        }
         // 有请求在飞时不能静默丢弃。
         //
         // review 2026-11-30 发现（C4 严重）：
@@ -1252,14 +1297,14 @@ public class ReaderService extends AccessibilityService {
                 }
                 if (img == null || img.isEmpty()) {
                     Log.w(TAG, "OCR fallback: screencap failed");
-                    Bus.publishStatus("图片题：截屏失败（需 root）", "error");
+                    Bus.publishStatus("截图失败（需要 root）", "error");
                     return;
                 }
                 Log.d(TAG, "OCR fallback: sending " + (img.length() / 1024) + "KB image");
                 String struct;
                 String q0;
                 if (force) {
-                    // 用户主动按了 → 只发截图，a11y 文本和 structured 一律不带。
+                    // 用户主动按了 → 不带 structured（它可能是 "(2分)" 这种空壳）。
                     //
                     // 为什么：a11y 文本里混着「答案保存成功」这类提示语，
                     // structured 也可能是 "(2分)" 这种空壳。带着它们只会让
@@ -1267,9 +1312,14 @@ public class ReaderService extends AccessibilityService {
                     //
                     // 之前用「有没有 ≥2 个选项」判断要不要带，等于又在猜
                     // 「这一屏有没有题」。air 说得对：按了就是按了，别猜。
+                    //
+                    // 但 **直连路径** 需要 a11y 文本：DirectSolver 靠它把模型回的
+                    // {"index":N} 映射回选项原文（不带就是「B（选项未读全，请核对）」）。
+                    // PC 路径自己会解析图片，不依赖这段文本，所以按是否直连分开。
                     struct = "";
-                    q0 = "";
-                    Log.d(TAG, "OCR fallback: force → 只发截图，不带 a11y 文本");
+                    q0 = ConfigStore.hasApiKey() ? (a11yText == null ? "" : a11yText) : "";
+                    Log.d(TAG, "OCR fallback: force → 不带 structured，"
+                            + (q0.isEmpty() ? "不带 a11y 文本" : "带 a11y 文本（直连需要选项映射）"));
                 } else {
                     // 自动轮询：带 structured 让服务端判图片题（有选项无题干）
                     struct = readStructured();
@@ -1281,7 +1331,7 @@ public class ReaderService extends AccessibilityService {
                 if ("none".equals(a.source)) {
                     Log.d(TAG, "OCR fallback: server says not a question, drop");
                     Bus.publishStatus(a.text == null || a.text.isEmpty()
-                            ? "未识别到题目" : a.text, "off");
+                            ? "未识别到内容" : a.text, "off");
                     return;
                 }
                 String dedupKey = a.stableKey.isEmpty() ? a.screenHash : a.stableKey;
@@ -1442,10 +1492,16 @@ public class ReaderService extends AccessibilityService {
         // 视觉模式必须带图 —— 整屏截图才是视觉模型的输入，纯文本没有意义。
         // 转走 handleWithOcr：它会 screencap 再把 base64 一起上送。
         // 这是 vision 模式的核心：不再依赖 a11y 文本，只看像素。
-        if (vision != null && !vision.isEmpty()) {
+        //
+        // 没 root 时 handleWithOcr 会把请求退回这里（截不了屏），
+        // 所以这一支必须先过 hasRoot()，否则两个方法互相转 = 死循环。
+        if (vision != null && !vision.isEmpty() && hasRoot()) {
             Log.d(TAG, "handleText: vision mode=" + vision + "，改走截图路径");
             handleWithOcr(text, force, fast, vision);
             return;
+        }
+        if (vision != null && !vision.isEmpty()) {
+            Log.d(TAG, "handleText: vision mode=" + vision + " 无 root，退回纯文本");
         }
         final String q = text;
         final String structured = readStructured();
@@ -1483,7 +1539,7 @@ public class ReaderService extends AccessibilityService {
                         Bus.publishV2("", "", "none", "", 0);
                     }
                     Bus.publishStatus(a.text == null || a.text.isEmpty()
-                            ? "未识别到题目" : a.text, "off");
+                            ? "未识别到内容" : a.text, "off");
                     return;
                 }
                 // 去重键优先用 stableKey（题干+选项哈希，滚动不变），
@@ -1541,6 +1597,30 @@ public class ReaderService extends AccessibilityService {
 
     /** 完整上送：question=整屏文本兜底，image=OCR图，structured=区域抽取JSON */
     private Answer askPC(String question, String image, String structured) {
+        // ── 直连优先：配了 API Key 就完全不走 PC ──
+        //
+        // 三条上送路径（handleText / handleWithImageUrl / handleWithOcr）都汇到
+        // 这里，所以只要在这一处分流，「手机单独工作」就自动覆盖文本题、
+        // 配图题、截屏题。配了 key 时连 PC 的连接超时都不花。
+        if (ConfigStore.hasApiKey()) {
+            boolean fast = Boolean.TRUE.equals(FAST_TLS.get());
+            DirectSolver.Result dr = DirectSolver.solve(question, image, structured, fast);
+            Answer a = new Answer();
+            a.text = dr.text;
+            a.stem = dr.stem;
+            a.source = dr.source;
+            a.type = dr.type;
+            a.screenHash = dr.screenHash;
+            a.stableKey = dr.stableKey;
+            a.ms = dr.ms;
+            a.count = dr.count;
+            // 只打「有没有配」，不打 key 本身
+            Log.d(TAG, "direct path: base=" + ConfigStore.apiBase()
+                    + " model=" + ConfigStore.apiModel()
+                    + " key=" + ConfigStore.maskApiKey()
+                    + " -> src=" + a.source + " type=" + a.type + " " + a.ms + "ms");
+            return a;
+        }
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(ConfigStore.endpoint()).openConnection();
